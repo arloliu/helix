@@ -9,6 +9,7 @@ import (
 
 	"github.com/arloliu/helix/internal/metrics"
 	"github.com/arloliu/helix/policy"
+	"github.com/arloliu/helix/replay"
 	"github.com/arloliu/helix/types"
 	"github.com/stretchr/testify/require"
 )
@@ -268,4 +269,170 @@ func TestAdaptiveWrite_FireForgetLimitBoundsPendingAdmissions(t *testing.T) {
 	mc.Lock()
 	defer mc.Unlock()
 	require.EqualValues(t, 1, mc.writeDropped[ClusterB], "exactly one write is dropped over the limit")
+}
+
+// panickingMarshaler is an argument whose MarshalBinary panics.
+// The test sessions never call it; the replay encoder does.
+type panickingMarshaler struct{}
+
+func (panickingMarshaler) MarshalBinary() ([]byte, error) { panic("caller marshaler exploded") }
+
+// admissionRow is one argument a replay admission must survive on a goroutine Helix owns.
+type admissionRow struct {
+	name string
+	arg  any
+	// wantErr is the admission result; nil means the payload is queued.
+	wantErr error
+}
+
+// admissionRows returns a nil pointer, which must be admitted,
+// and a value whose marshaler panics, which must be refused without a panic.
+func admissionRows() []admissionRow {
+	return []admissionRow{
+		{name: "nil pointer", arg: (*time.Time)(nil)},
+		{name: "panicking marshaler", arg: panickingMarshaler{}, wantErr: types.ErrUnsupportedReplayArg},
+	}
+}
+
+// admissionRecorder is a Replayer that admits through a real MemoryReplayer
+// and reports the result of every Enqueue on a buffered channel.
+// Each send also selects on the test's context, so an unexpected extra admission cannot block the test.
+type admissionRecorder struct {
+	queue   *replay.MemoryReplayer
+	ctx     context.Context
+	results chan error
+}
+
+func newAdmissionRecorder(t *testing.T) *admissionRecorder {
+	t.Helper()
+
+	queue := replay.NewMemoryReplayer()
+	t.Cleanup(queue.Close)
+
+	return &admissionRecorder{queue: queue, ctx: t.Context(), results: make(chan error, 4)}
+}
+
+func (r *admissionRecorder) Enqueue(ctx context.Context, p types.ReplayPayload) error {
+	err := r.queue.Enqueue(ctx, p)
+	select {
+	case r.results <- err:
+	case <-r.ctx.Done():
+	}
+
+	return err
+}
+
+// next waits for the result of the next admission.
+func (r *admissionRecorder) next(t *testing.T) error {
+	t.Helper()
+
+	select {
+	case err := <-r.results:
+		return err
+	case <-time.After(regressionWaitTimeout):
+		t.Fatal("the failed write must reach replay admission")
+
+		return nil
+	}
+}
+
+// requireAdmittedOnce asserts, at a point where nothing can admit any more,
+// that exactly one admission happened with the row's result, and what the queue holds.
+func (r *admissionRecorder) requireAdmittedOnce(t *testing.T, tt admissionRow, first error) {
+	t.Helper()
+
+	require.Empty(t, r.results, "exactly one admission")
+	if tt.wantErr != nil {
+		require.ErrorIs(t, first, tt.wantErr)
+		require.Zero(t, r.queue.Len(), "a refused payload is not queued")
+
+		return
+	}
+	require.NoError(t, first)
+	require.Equal(t, 1, r.queue.Len())
+	queued, ok := r.queue.TryDequeue()
+	require.True(t, ok)
+	require.Equal(t, []any{tt.arg}, queued.Args[len(queued.Args)-1:])
+}
+
+// TestAdaptiveWrite_BackgroundLegAdmission_NilPointerAndPanickingArgument asserts that replay admission of a failed leg
+// neither panics nor loses the outcome, both on the strategy's goroutine and inline on the caller,
+// for a nil pointer argument and for an argument whose marshaler panics.
+func TestAdaptiveWrite_BackgroundLegAdmission_NilPointerAndPanickingArgument(t *testing.T) {
+	for _, tt := range admissionRows() {
+		t.Run("strategy goroutine/"+tt.name, func(t *testing.T) {
+			failB := errors.New("cluster B rejected the background write")
+			sa, sb := newRecordingSession(nil), newRecordingSession(failB)
+			gate := make(chan struct{})
+			sb.gate = gate
+			adaptive := policy.NewAdaptiveDualWrite()
+			adaptive.ForceDegrade(ClusterB)
+			recorder := newAdmissionRecorder(t)
+			dropped := make(chan error, 4)
+
+			client, err := NewCQLClient(sa, sb,
+				WithWriteStrategy(adaptive),
+				WithRecoveryProbeDisabled(),
+				WithReplayer(recorder),
+				WithOnReplayDropped(func(_ types.ReplayPayload, err error) { dropped <- err }),
+			)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+			// Registered after Close so it runs before it: Close waits for the leg the gate holds.
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+
+			require.NoError(t, client.Query("INSERT INTO t (k, v) VALUES (?, ?)", 1, tt.arg).ExecContext(t.Context()))
+			// The completion callback is registered once ExecContext has returned,
+			// so the leg's failure is admitted on the strategy's goroutine, not inline.
+			release()
+			first := recorder.next(t)
+
+			// Close waits for the background leg, so nothing can be admitted or dropped after it returns.
+			client.Close()
+			recorder.requireAdmittedOnce(t, tt, first)
+			requireDropReports(t, dropped, tt)
+		})
+	}
+
+	for _, tt := range admissionRows() {
+		t.Run("inline/"+tt.name, func(t *testing.T) {
+			deferred := &manualDeferredError{}
+			recorder := newAdmissionRecorder(t)
+			dropped := make(chan error, 4)
+			client, err := NewCQLClient(newMockSession(), newMockSession(),
+				WithWriteStrategy(&deferredStrategy{result: deferred}),
+				WithReplayer(recorder),
+				WithOnReplayDropped(func(_ types.ReplayPayload, err error) { dropped <- err }),
+			)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+
+			// The leg completed before the client registers, so its admission runs inline on this goroutine.
+			deferred.complete(errors.New("background failure"))
+			var execErr error
+			require.NotPanics(t, func() {
+				execErr = client.Query("INSERT INTO t (id, v) VALUES (1, ?)", tt.arg).Exec()
+			})
+			require.NoError(t, execErr, "cluster A acknowledged the write")
+			first := recorder.next(t)
+
+			client.Close()
+			recorder.requireAdmittedOnce(t, tt, first)
+			requireDropReports(t, dropped, tt)
+		})
+	}
+}
+
+// requireDropReports asserts that a refused admission was reported once as a dropped replay and an admitted one not at all.
+func requireDropReports(t *testing.T, dropped chan error, tt admissionRow) {
+	t.Helper()
+
+	if tt.wantErr == nil {
+		require.Empty(t, dropped, "an admitted write is not a dropped replay")
+
+		return
+	}
+	require.Len(t, dropped, 1, "a refused admission is reported once")
+	require.ErrorIs(t, <-dropped, tt.wantErr)
 }

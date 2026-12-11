@@ -868,16 +868,31 @@ const avgArgEncodedSize = 24
 // Special handling is provided for UUID types ([16]byte arrays) which are
 // encoded as MessagePack extensions to preserve their type through serialization.
 //
+// Encoding can call caller code, a marshal method of the argument's type,
+// and it runs on goroutines the caller cannot guard,
+// so a panic raised while an argument is encoded is recovered here
+// and returned as types.ErrUnsupportedReplayArg with a nil result.
+// The error names the argument's index and type and the type of the panic value;
+// it never formats the panic value, because formatting it can run caller code that panics again.
+//
 // Parameters:
 //   - args: Slice of arguments to encode
 //
 // Returns:
 //   - msgp.Raw: Encoded arguments as raw MessagePack bytes
-//   - error: Encoding error if any argument type is not supported
-func encodeArgs(args []any) (msgp.Raw, error) {
+//   - error: Encoding error if any argument type is not supported or its encoding panics
+func encodeArgs(args []any) (raw msgp.Raw, err error) {
 	if len(args) == 0 {
 		return nil, nil
 	}
+
+	i := 0
+	defer func() {
+		if r := recover(); r != nil {
+			raw, err = nil, fmt.Errorf("%w: argument %d is %T: encoding panicked with a value of type %T",
+				types.ErrUnsupportedReplayArg, i, args[i], r)
+		}
+	}()
 
 	// Encode as a MessagePack array
 	// Note: the queries typically have < 100 parameters, so overflow is not a concern
@@ -890,11 +905,11 @@ func encodeArgs(args []any) (msgp.Raw, error) {
 	//nolint:gosec // overflow checked above
 	buf = msgp.AppendArrayHeader(buf, uint32(len(args)))
 
-	for i, arg := range args {
-		var err error
-		buf, err = appendArg(buf, arg)
+	// The loop assigns the outer i so the recover above names the argument that panicked.
+	for i = range args {
+		buf, err = appendArg(buf, args[i])
 		if err != nil {
-			return nil, fmt.Errorf("%w: argument %d is %T: %w", types.ErrUnsupportedReplayArg, i, arg, err)
+			return nil, fmt.Errorf("%w: argument %d is %T: %w", types.ErrUnsupportedReplayArg, i, args[i], err)
 		}
 	}
 
@@ -907,12 +922,24 @@ func encodeArgs(args []any) (msgp.Raw, error) {
 // durations travel as MessagePack extensions so they decode back to the
 // value the driver expects. A nil byte slice is encoded as nil and an empty
 // one as an empty binary, so a replayed empty blob stays an empty blob.
+//
+// A *time.Time is encoded as the time.Time it points to.
+// Any other nil pointer is encoded as nil before any of its methods can be called,
+// which is how both drivers bind it; a non-nil pointer is encoded as before.
+// The nil check does not reach a nil pointer behind a non-nil pointer,
+// which msgp walks itself; encodeArgs recovers a panic raised there.
 func appendArg(buf []byte, arg any) ([]byte, error) {
 	switch v := arg.(type) {
 	case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
 		float32, float64, time.Time:
 		// The common scalars take msgp's own path without any reflection.
 		return msgp.AppendIntf(buf, arg)
+	case *time.Time:
+		if v == nil {
+			return msgp.AppendNil(buf), nil
+		}
+
+		return msgp.AppendTime(buf, *v), nil
 	case *big.Int:
 		if v == nil {
 			return msgp.AppendNil(buf), nil
@@ -946,6 +973,9 @@ func appendArg(buf []byte, arg any) ([]byte, error) {
 		return msgp.AppendBytes(buf, v), nil
 	}
 
+	if rv := reflect.ValueOf(arg); rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return msgp.AppendNil(buf), nil
+	}
 	if uuid, ok := tryConvertToUUID(arg); ok {
 		return msgp.AppendExtension(buf, &uuid)
 	}

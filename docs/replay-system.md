@@ -901,7 +901,8 @@ never changes which writes are reconcilable:
 |---|---|
 | bool, string, integers, floats | the same value (integers widen to `int64`) |
 | `[]byte` | `[]byte`; nil stays nil, empty stays empty |
-| `time.Time` | the same instant in UTC |
+| `time.Time`, `*time.Time` | the same instant in UTC |
+| a nil pointer of any type | NULL |
 | `gocql.UUID`, `[16]byte`, `google/uuid.UUID` | a 16-byte slice |
 | `*big.Int` (varint) | an equal `*big.Int` |
 | `*inf.Dec` (decimal) | an equal `*inf.Dec` |
@@ -914,6 +915,18 @@ top level, inside a `[]types.Duration`, and inside the `[]any` and
 `map[string]any` collections a replay decodes.
 Bind any other typed collection of durations with the driver's own type.
 An invalid `net.IP` (neither 4 nor 16 bytes) is rejected at enqueue.
+
+Any other non-nil pointer is carried as before.
+That is right for a pointer to a bool, string, integer, float or `[]byte`,
+and for a `*gocql.UUID` or `*gocql.Duration` of the driver in use.
+It is not right for a `*net.IP`, a pointer to a slice or a map, or a pointer to a pointer:
+pass the value, not a pointer.
+A non-nil `*types.Duration` is not bound by the live write either, so pass the `types.Duration` value.
+With the NATS replayer, a nil pointer inside a `[]any` bound to a tuple is replayed as a NULL component,
+where the live write binds an empty one.
+A value that is not a 16-byte array but whose `MarshalBinary` returns 16 bytes is carried as those 16 bytes, as a UUID would be;
+a named string type with such a method therefore replays different text with no error.
+An argument whose own encoding method panics is rejected at enqueue like an unsupported type.
 
 Structs, user-defined types (UDTs), and maps with non-string keys are not
 carried; bind them as a driver-supported representation or use `Strict()`.
