@@ -441,6 +441,8 @@ type ReplayWorker interface {
 	Start() error
 
 	// Stop gracefully stops the worker and waits for pending work to complete.
+	// A call made while another Stop is in progress must also wait until
+	// that work is complete: Close relies on it before closing the sessions.
 	Stop()
 
 	// IsRunning returns whether the worker is currently running.

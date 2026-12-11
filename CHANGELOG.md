@@ -45,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A NATS worker terminates a stored message that declares more statements as corrupt when it decodes it,
   and reports it through `WithOnCorruptMessage` and the corrupt-message counter.
   That decode limit protects only an upgraded worker, so upgrade every worker before relying on it.
+- **A `replay.Worker.Stop` called during another `Stop` now waits for the worker to stop**, where it returned at once.
+  So does the `Stop` inside `CQLClient.Close`.
+  A worker callback that calls `Stop`, or the owning client's `Close`, while a stop is in progress now blocks for ever,
+  as one that calls it with no stop in progress already did:
+  `Stop` waits for the goroutine the callback runs on.
+  Hand the stop to another goroutine instead.
+  `WithExecuteTimeout` is now documented as bounding only an executor that honours its context;
+  `Stop` waits for one that does not, however long it takes.
+  The `ReplayWorker` interface now states the same requirement for a custom worker handed to `WithReplayWorker`:
+  `Close` closes the sessions as soon as its `Stop` returns.
 
 ### Fixed
 
@@ -59,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A replay message's declared batch length is checked before it is allocated.**
   A NATS worker allocated every statement a message declared before reading the first one,
   so a 23-byte message declaring 2^32-1 statements asked for about 160 GiB.
+- **`CQLClient.Close` no longer closes the sessions while a replay attempt is still returning.**
+  When another goroutine was already stopping the client's replay worker, `Close` returned from its own `Stop` at once
+  and closed both sessions under the attempt.
+- **A `replay.Worker.Stop` that races `Start` no longer returns before the worker's goroutines have finished.**
+  It could return while `Start` was still launching them, and they then ran their shutdown after `Stop` had returned.
 
 ## [1.12.0] — 2026-11-14
 

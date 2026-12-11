@@ -42,3 +42,9 @@
 ## 2026-12-11
 * **Creation**: [Replay argument encoding](/replay/argument-encoding.md) records the order of checks in `appendArg`, the nil-pointer check before any caller method, the `*time.Time` case, and the recover in `encodeArgs`.
 * **Update**: [Replay argument encoding](/replay/argument-encoding.md) adds the batch statement limit, checked at admission before any argument is encoded and at decode by the file-level msgp limit directive.
+
+## 2026-12-12
+* **Update**: [Client lifecycle order](/root/client-lifecycle-order.md) adds the failure mode that `Close` closes the sessions as soon as its own `ReplayWorker.Stop` returns,
+  so it relies on a `Stop` that finds another stop in progress waiting for it; `replay/worker.go` is now cited.
+* **Update**: [Observation hub](/root/observation-hub.md), [Replay argument encoding](/replay/argument-encoding.md) and [Cluster gate](/replay/cluster-gate.md) refresh digests only;
+  the edits to `session_lifecycle.go`, `replay/nats.go` and `replay/worker.go` are doc comments and the worker's `Start` and `Stop`, which those entries do not describe.

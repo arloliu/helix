@@ -159,6 +159,8 @@ func WithRetryWindow(d time.Duration) WorkerOption {
 // Use it when a custom ExecuteFunc produces errors the default classifier
 // does not recognise.
 // A nil classifier keeps the default.
+// The classifier is called on a worker goroutine after a failed attempt,
+// so it must not call [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
 //
 // Parameters:
 //   - fn: The classifier to use

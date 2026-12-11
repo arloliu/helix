@@ -4,14 +4,15 @@ title: Client lifecycle order
 description: What fixes the position of each background component in NewCQLClient's start sequence, in a failed constructor's unwind, and in Close.
 tags: [root, lifecycle, close, shutdown, events, replay, mirror, recovery-probe]
 status: draft
-generated: {by: "claude/opus-5.5", at: 2026-09-24T12:00:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
   - {resource: wiring.go, digest: sha256:56554ceeda09d27e, revision: 3b38f02}
-  - {resource: session_lifecycle.go, digest: sha256:d4c019cea9db4a23, revision: 3b38f02}
+  - {resource: session_lifecycle.go, digest: sha256:c4e6e3070d1b4634, revision: 9416532}
   - {resource: background_loop.go, digest: sha256:8a2019a45f53ba18, revision: 3b38f02}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 3b38f02}
   - {resource: mirror_dispatch.go, digest: sha256:2cfa64f1379d0b49, revision: 3b38f02}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 3b38f02}
+  - {resource: replay/worker.go, digest: sha256:e581d6dad168fdcd, revision: 9416532}
 ---
 
 # What it does
@@ -75,6 +76,11 @@ The loops read `backgroundLoop.ctx` directly rather than taking it as a paramete
 - A custom `RecoveryProbe.Probe` or `SessionRefresher` that ignores its context blocks `Close` at the first join,
   before any write, mirror, or replay work drains.
 - Moving the dispatcher's `start` earlier than `startReplayWorker` leaks the delivery goroutine on a worker start failure.
+- `Close` relies on `ReplayWorker.Stop` blocking for every caller, not only the first:
+  it closes the sessions as soon as its own `Stop` returns.
+  `replay.Worker.Stop` makes a call that finds a stop in progress wait on `stopDone`,
+  which the first `Stop` closes after joining the worker's wait group.
+  A custom `ReplayWorker` whose concurrent `Stop` returns early lets `Close` close the sessions under a replay attempt still in flight.
 
 # Where to look
 
@@ -87,3 +93,4 @@ The loops read `backgroundLoop.ctx` directly rather than taking it as a paramete
 - loop lifecycle: `background_loop.go` → `backgroundLoop`
 - loop fields: `cql_client.go` → `CQLClient`
 - shutdown sequence: `session_lifecycle.go` → `Close`
+- replay worker stop: `replay/worker.go` → `(*Worker).Stop`
