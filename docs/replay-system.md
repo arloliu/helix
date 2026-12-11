@@ -17,6 +17,7 @@ The Helix Replay System provides **asynchronous reconciliation** for partial wri
 
 ```go
 // Development: Both in same process (simple)
+// The worker carries its own gate: see "Hold Replay Back per Cluster".
 client, _ := helix.NewCQLClient(sessionA, sessionB,
     helix.WithReplayer(replayer),       // Queue
     helix.WithReplayWorker(worker),     // Consumer (auto-starts)
@@ -250,7 +251,10 @@ func main() {
     // replays to the correct cluster and preserves timestamps.
     // ExecuteTimeout is the outer bound; add helix.WithClusterWriteTimeout
     // to the client to bound each attempt more tightly.
+    // WithClusterGate(client.ReplayAllowed) holds replay to a cluster the
+    // client sees as draining or degraded, as the client's own worker does.
     worker := replay.NewMemoryWorker(replayer, client.DefaultExecuteFunc(),
+        replay.WithClusterGate(client.ReplayAllowed),
         replay.WithPollInterval(100*time.Millisecond),
         replay.WithExecuteTimeout(30*time.Second),
     )
@@ -355,8 +359,9 @@ func main() {
         log.Fatal(err)
     }
 
-    // Create NATS worker using DefaultExecuteFunc
+    // Create NATS worker using DefaultExecuteFunc, gated like the client's own worker
     worker := replay.NewNATSWorker(replayer, client.DefaultExecuteFunc(),
+        replay.WithClusterGate(client.ReplayAllowed),
         replay.WithBatchSize(100),
         replay.WithPollInterval(500*time.Millisecond),
         replay.WithExecuteTimeout(30*time.Second),
@@ -381,6 +386,11 @@ func main() {
 }
 ```
 
+While the gate holds a cluster, its messages stay in the stream,
+where they keep ageing toward `MaxAge` and count against the stream limits.
+The gate is local to this worker: another process on the stream, a worker built without it,
+and a manual `Dequeue` do not apply it.
+
 **When to use:**
 - Small to medium deployments
 - When you need durability but not dedicated replay infrastructure
@@ -401,6 +411,10 @@ for replay workers. It automatically handles:
 - **Batch Operations**: Properly handles batch payloads with correct `BatchType`
 - **Timestamp Preservation**: Applies the original write timestamp for idempotency
 - **Context Handling**: Respects context cancellation and timeouts
+
+It does not consult the client's replay gate.
+Give the worker `replay.WithClusterGate(client.ReplayAllowed)`, as the patterns above do,
+so replay waits while the client sees a cluster as draining or degraded or its `WithReplayGate` predicate refuses it.
 
 **When to use DefaultExecuteFunc:**
 - All patterns (embedded worker or dedicated service)
@@ -540,6 +554,7 @@ func main() {
 
     // Create worker with DefaultExecuteFunc and callbacks for observability
     worker := replay.NewNATSWorker(replayer, client.DefaultExecuteFunc(),
+        replay.WithClusterGate(client.ReplayAllowed),
         replay.WithBatchSize(100),
         replay.WithPollInterval(500*time.Millisecond),
         replay.WithOnSuccess(func(p types.ReplayPayload) {
@@ -575,6 +590,11 @@ func main() {
     log.Println("Replay service stopped")
 }
 ```
+
+In the replay service, `client.ReplayAllowed` applies only drain, when the service has a `TopologyWatcher`,
+and the service's own `WithReplayGate`:
+the degraded state lives in the application pods that perform the live writes, and does not reach this process.
+Messages held for a gated cluster stay in the stream, subject to `MaxAge` and the stream limits.
 
 **When to use:**
 - Production deployments
@@ -643,6 +663,7 @@ retention bound unless a custom classifier dead-letters them.
 
 ```go
 worker := replay.NewMemoryWorker(replayer, client.DefaultExecuteFunc(),
+    replay.WithClusterGate(client.ReplayAllowed),
     replay.WithRetryPolicy(replay.RetryWhileRetained),
     replay.WithRetryWindow(6*time.Hour), // memory only
     replay.WithReplayClassifier(func(err error) replay.ReplayDisposition {
@@ -1169,10 +1190,50 @@ While a cluster's gate is closed,
 the memory worker asks it about that cluster's parked payloads once per `PollInterval`, not once per payload.
 
 A `helix.NewCQLClient` with `WithAutoMemoryWorker` installs its own gate on the worker it builds:
-replay never runs against a draining cluster, and `helix.WithReplayGate(func(helix.ClusterID) bool)`
-adds the operator's control, for example to quarantine a cluster during a repair. Mirror workers
-are not gated by the source client, and a worker supplied through `WithReplayWorker` must carry its
-own gate (the client logs a startup warning otherwise).
+replay never runs against a draining cluster,
+and `helix.WithReplayGate(func(helix.ClusterID) bool)` adds the operator's control, for example to quarantine a cluster during a repair.
+Mirror workers are not gated by the source client,
+and a worker supplied through `WithReplayWorker` must carry its own gate.
+The client cannot see whether a supplied worker is gated.
+It logs a startup warning through its logger
+whenever a supplied worker is combined with a `TopologyWatcher` or with a non-nil `WithReplayGate` predicate,
+whether or not that worker has a gate, and it does not log this warning in any other configuration.
+So the warning is a reminder to check the worker, and its absence does not mean the worker is gated.
+
+The client's gate is exported as `client.ReplayAllowed`.
+A worker built after the client takes it with `replay.WithClusterGate(client.ReplayAllowed)`
+(see [Pattern 1](#pattern-1-embedded-worker-developmentsimple-deployments)).
+A worker supplied through `WithReplayWorker` exists before the client,
+so its gate reads the client through a pointer stored once `NewCQLClient` has returned:
+
+```go
+var bound atomic.Pointer[helix.CQLClient]
+worker := replay.NewNATSWorker(replayer, executeFunc,
+    replay.WithClusterGate(func(c types.ClusterID) bool {
+        client := bound.Load()
+        return client != nil && client.ReplayAllowed(c)
+    }),
+)
+client, err := helix.NewCQLClient(sessionA, sessionB,
+    helix.WithReplayer(replayer),
+    helix.WithReplayWorker(worker),
+    helix.WithWriteStrategy(policy.NewAdaptiveDualWrite()),
+)
+if err != nil {
+    log.Fatal(err)
+}
+bound.Store(client) // replay is held until this line
+```
+
+The client still starts the worker and `Close` still stops it.
+The gate stays closed until the pointer is stored, so a caller that forgets the store has a worker that never replays.
+A custom `ReplayWorker` asks `client.ReplayAllowed` directly before each attempt.
+The gate is local to each worker:
+another process on the same stream, a worker built without it, and a manual `Dequeue` do not consult it.
+The drain term of `ReplayAllowed` permits replay to a cluster
+until the client has applied the first `TopologyWatcher` update that concerns that cluster;
+the gate as a whole answers true only when the degraded hold and the `WithReplayGate` predicate permit it too.
+`ReplayAllowed` does not consult the failover policy or any circuit breaker.
 
 ```go
 var quarantined atomic.Bool
@@ -1226,7 +1287,8 @@ What this costs:
     Its backlog waits instead, and resumes when the strategy recovers.
 
 A worker supplied through `WithReplayWorker` receives no gate from the client, this one included.
-Build the same rule into the worker's own gate:
+Bind it to `client.ReplayAllowed` as shown above, which applies this rule together with drain and `WithReplayGate`,
+or build the degraded rule alone into the worker's own gate:
 
 ```go
 strategy := policy.NewAdaptiveDualWrite()
@@ -1323,6 +1385,8 @@ so a cluster sees at most one replay attempt at a time from each worker process.
 To hold replay back while a cluster warms up, close its gate:
 `helix.WithReplayGate` on a client-built worker, or `replay.WithClusterGate` on a worker you build
 (see [Hold Replay Back per Cluster](#9-hold-replay-back-per-cluster)).
+On a worker you build, `replay.WithClusterGate(client.ReplayAllowed)`
+applies `WithReplayGate`, drain and the degraded hold as well.
 Payloads stay queued without spending an attempt.
 Once the gate opens, a held payload's next check is due within `PollInterval`;
 on the memory worker it is subject to the retained scheduler's progress,

@@ -514,6 +514,8 @@ func WithBehaviorProfile(profile BehaviorProfile) Option {
 // Mirror workers are never gated by the source client,
 // and a worker supplied through [WithReplayWorker] must carry its own
 // [replay.WithClusterGate]; the client logs a startup warning in that case.
+// A worker the client does not build applies this predicate, drain and the degraded hold by taking [CQLClient.ReplayAllowed];
+// that method shows how.
 //
 // The predicate runs before every replay attempt, so it must be cheap,
 // non-blocking, and safe for concurrent use. A predicate that panics
@@ -902,6 +904,9 @@ func WithReplayer(replayer Replayer) Option {
 // and stopped when the client is closed.
 // A worker instance therefore serves exactly one [CQLClient] for that client's lifetime;
 // build a new worker for another client.
+//
+// The client installs no replay gate on a supplied worker: it must carry its own.
+// Give it [CQLClient.ReplayAllowed]; that method shows the pattern for a worker built before the client.
 //
 // Cannot be combined with [WithAutoMemoryWorker], which builds a replayer
 // and worker of its own: [NewCQLClient] rejects the pair with an option

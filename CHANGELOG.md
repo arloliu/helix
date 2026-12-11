@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A draining alternative, one an `AllowedClusters` override excludes,
   and a read without FallbackRead still return a plain `ErrNotFound`.
   See the [FallbackRead Guide](docs/fallback-read.md#availability-semantics).
+- **`CQLClient.ReplayAllowed`**, the replay gate the client installs on the worker it builds for `WithAutoMemoryWorker`:
+  false while a cluster is draining, while the client holds it as degraded, or while the `WithReplayGate` predicate refuses it.
+  A worker the client does not build gets the same gate with `replay.WithClusterGate(client.ReplayAllowed)`,
+  directly when it is built after the client,
+  or through a pointer stored after `NewCQLClient` returns when it is supplied through `WithReplayWorker`.
+  Such a worker was ungated unless the caller wrote its own gate, and the client still installs none on it.
+  A NATS worker holding a cluster leaves its messages in the stream, where they age toward `MaxAge`;
+  the gate is local to the worker that asks, and a manual `Dequeue` does not consult it.
+  See [Hold Replay Back per Cluster](docs/replay-system.md#9-hold-replay-back-per-cluster).
 
 ### Changed
 

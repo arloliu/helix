@@ -340,6 +340,7 @@ func WithEvictionWatch() WorkerOption {
 // permit a cluster before replay runs, whichever order the options came in.
 // A helix client that builds its own worker appends a gate driven by drain
 // and its operator predicate (see helix.WithReplayGate).
+// A worker the client does not build gets the same gate by passing helix.CQLClient.ReplayAllowed here.
 //
 // The predicate must be cheap, non-blocking, and safe for concurrent use.
 // A gate that panics counts as closed.
