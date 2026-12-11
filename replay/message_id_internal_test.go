@@ -2,7 +2,9 @@ package replay
 
 import (
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/arloliu/helix/types"
@@ -96,4 +98,63 @@ func TestMessageID_AbsentForNonIdempotentPayloads(t *testing.T) {
 func TestMessageID_GoldenValue(t *testing.T) {
 	msg := makeSimpleNATSMsg(t, "INSERT INTO t (k) VALUES (?)", 1)
 	require.Equal(t, "bdbd96d86c608e9623084a995e0e9ec445ace8cc25146fcd57497c81060dece4", msg.messageID())
+}
+
+// TestMessageID_StableAcrossNilPointerAndTimePointerEncoding pins message ids recorded from the encoder
+// before nil pointers and *time.Time were handled.
+// Every argument that encoded the same then keeps its id;
+// a nil pointer that encoded to a value now has the id of any nil argument,
+// and a *time.Time in a zone whose offset has a seconds part has the id of its time.Time value.
+func TestMessageID_StableAcrossNilPointerAndTimePointerEncoding(t *testing.T) {
+	single := func(args ...any) types.ReplayPayload {
+		return types.ReplayPayload{TargetCluster: types.ClusterA, Query: "INSERT", Args: args, Timestamp: 1, Priority: types.PriorityHigh}
+	}
+	id := uuid.MustParse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+	text := "x"
+
+	stable := []struct {
+		name    string
+		payload types.ReplayPayload
+		want    string
+	}{
+		{name: "ordinary values", payload: single(int64(1), "v", true, 1.5), want: "bd5f76df3f655052cf8f1084e0076316bcdbe31b23bd78f550452d924e5240cd"},
+		{name: "*string", payload: single(&text), want: "78859421a8e775a736c53a6ca8c7a131812080e10865ed4452b1b3621373f4d2"},
+		{name: "*uuid.UUID", payload: single(&id), want: "aeda5c5d104fb7cedc840c10493db6539c260bf2db05a186516e2e95bf498b18"},
+		{name: "one-key map", payload: single(map[string]any{"k": "v"}), want: "7384d766a229d20daac71f2f198dc3f0a70cb62661e154bdcfd9389d8dfba255"},
+		{name: "batch", payload: types.ReplayPayload{
+			TargetCluster: types.ClusterA, IsBatch: true, Timestamp: 1, Priority: types.PriorityHigh,
+			BatchStatements: []types.BatchStatement{{Query: "INSERT", Args: []any{int64(1), "v", true, 1.5, &text, &id, map[string]any{"k": "v"}}}},
+		}, want: "16b7dff17109d73016dc0345b6d9eb137745b28cdf5f445b68eabe5a1a2f7eaf"},
+	}
+	for _, tt := range stable {
+		t.Run("stable/"+tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, identityOf(t, tt.payload))
+		})
+	}
+
+	nilID := identityOf(t, single((*string)(nil)))
+	changed := []struct {
+		name  string
+		arg   any
+		oldID string
+	}{
+		{name: "nil-safe pointer-receiver MarshalBinary", arg: (*nilSafeBinary)(nil), oldID: "8658262a48d49adc1b15910ac4574f900bfdba38e1334d654a53bceba6939c6e"},
+		{name: "nil-safe pointer-receiver MarshalMsg", arg: (*nilSafeMsg)(nil), oldID: "40ae29b9a19cbe45e90cdce710234cdffb0502cc79aa089cd8e857b345a0e94a"},
+		{name: "nil-safe extension", arg: (*nilSafeExtension)(nil), oldID: "606d2e7e9055ad5db6b676050c585c2ed89ff0a179129bb1b1d8f606a7e78f0f"},
+		{name: "extension with zero Len", arg: (*emptyExtension)(nil), oldID: "cf90de9529dba807e6f2170d810f65257aeba761fa58a686a7e7923c6878dadc"},
+	}
+	for _, tt := range changed {
+		t.Run("nil pointer/"+tt.name, func(t *testing.T) {
+			got := identityOf(t, single(tt.arg))
+			require.NotEqual(t, tt.oldID, got)
+			require.Equal(t, nilID, got)
+		})
+	}
+
+	t.Run("*time.Time with a seconds offset", func(t *testing.T) {
+		at := time.Date(2026, 12, 10, 1, 2, 3, 4000, time.FixedZone("odd", 3601))
+		got := identityOf(t, single(&at))
+		require.NotEqual(t, "4d8f0c3ff46775b4306d0a46c4d031f6e10bf8b31658ca0471b9a5fdbff1132e", got)
+		require.Equal(t, identityOf(t, single(at)), got)
+	})
 }

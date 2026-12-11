@@ -15,6 +15,7 @@ The root package decides when to enqueue a partial write; replay payload contrac
 # Entries
 
 * [Cluster gate](/replay/cluster-gate.md) - how a worker holds replay back per cluster without spending attempts or deliveries.
+* [Replay argument encoding](/replay/argument-encoding.md) - the order the encoder tries each argument, which steps run caller code, and where their panics are caught.
 
 # Entry points
 

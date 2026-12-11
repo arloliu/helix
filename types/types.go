@@ -403,7 +403,8 @@ var (
 	ErrBothClustersFailed = errors.New("helix: write failed on both clusters")
 
 	// ErrUnsupportedReplayArg reports a query argument no replay backend can
-	// carry (a struct or user-defined type, or a map with non-string keys).
+	// carry (a struct or user-defined type, or a map with non-string keys),
+	// or an argument whose encoding panics.
 	// Both replayers reject such a payload at enqueue, so the write is
 	// reported as a dropped replay instead of failing later in a worker.
 	ErrUnsupportedReplayArg = errors.New("helix: replay cannot carry an argument of this type")

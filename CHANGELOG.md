@@ -24,6 +24,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Those reads no longer return the bare `ErrNotFound` value.**
   Code that compares with `==` instead of `errors.Is` or `IsNotFound` stops matching in the cases above.
+- **A panic raised while a replay argument is encoded is an enqueue error.**
+  Both bundled replayers return `types.ErrUnsupportedReplayArg`, naming the argument's index and type and the type of the panic value,
+  and the write is reported as a dropped replay, or as a failed mirror write for a mirror publisher.
+  The panic used to reach the caller, or end the process on a goroutine Helix owns.
+- **A nil pointer argument whose type's own `MarshalBinary`, `MarshalMsg` or msgp extension methods accept a nil receiver replays as NULL**,
+  instead of what those methods produced.
+  One whose method returned an error is now admitted as NULL instead of refused.
+- **Message ids change for two kinds of argument:** such a nil pointer, and a `*time.Time` whose zone offset has a seconds part,
+  wherever the encoder meets them in a statement's arguments.
+  The top-level arguments of a batch are not part of its id, a non-idempotent payload has no id,
+  and a message already in a stream keeps the bytes and the id it was stored with.
+  During a rolling upgrade, the same payload published by an old and a new process within the duplicate window is stored twice.
+  Helix publishes each failed leg once, so that takes an application that re-enqueues a payload,
+  or the same write with a caller-set timestamp issued from processes of both versions.
+
+### Fixed
+
+- **A nil pointer argument no longer panics at replay admission.**
+  A nil `*time.Time`, `*uuid.UUID`, `*netip.Addr` or `*replay.UUID`, or a nil pointer to any type with a value-receiver marshal method,
+  panicked when a bundled replayer encoded it.
+  On a leg `AdaptiveDualWrite` completed in the background, a capture admitted by a mirror publisher,
+  or a failed mirror write handed to the mirror replayer, the panic ended the process.
+  Every nil pointer is now replayed as NULL, which is how both drivers bind it.
+- **A `*time.Time` in a zone whose offset has a seconds part replays as its instant.**
+  It was carried as 16 bytes that neither driver binds to a timestamp, so its replay could never execute.
 
 ## [1.12.0] — 2026-11-14
 

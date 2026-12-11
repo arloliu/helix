@@ -38,3 +38,6 @@
 
 ## 2026-11-15
 * **Creation**: [Not-found folding](/root/not-found-folding.md) records the sites that produce a single-row read's not-found and which of them return `ErrNotFoundUnconfirmed`.
+
+## 2026-12-11
+* **Creation**: [Replay argument encoding](/replay/argument-encoding.md) records the order of checks in `appendArg`, the nil-pointer check before any caller method, the `*time.Time` case, and the recover in `encodeArgs`.

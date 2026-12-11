@@ -922,3 +922,85 @@ func TestMirrorReplayDroppedEventRespectsCallerOnError(t *testing.T) {
 			"the internal handler must record IncMirrorReplayDropped for an unenqueueable capture")
 	})
 }
+
+// TestMirrorPublisher_Admission_NilPointerAndPanickingArgument asserts that a publisher's admission of a mirrored write
+// on the mirror worker neither panics nor loses the outcome,
+// for a nil pointer argument and for an argument whose marshaler panics.
+// A publisher's refusal is counted as a failed mirror execution, not as a dropped replay.
+func TestMirrorPublisher_Admission_NilPointerAndPanickingArgument(t *testing.T) {
+	for _, tt := range admissionRows() {
+		t.Run(tt.name, func(t *testing.T) {
+			publisher := newAdmissionRecorder(t)
+			collector := &recordingMirrorAwareMetrics{NopMetrics: metrics.NewNopMetrics()}
+			client, err := NewCQLClient(newMockSession(), nil,
+				WithMetrics(collector),
+				WithMirrorPublisher(publisher, mirror.WithWorkers(1)),
+			)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+
+			require.NoError(t, client.Query("INSERT INTO t (k) VALUES (?)", tt.arg).Mirror().ExecContext(t.Context()))
+			first := publisher.next(t)
+
+			// Close stops the mirror engine and waits for its worker, so nothing can be admitted after it returns.
+			client.Close()
+			publisher.requireAdmittedOnce(t, tt, first)
+			collector.mu.Lock()
+			defer collector.mu.Unlock()
+			if tt.wantErr == nil {
+				require.Equal(t, 1, collector.execOK)
+				require.Zero(t, collector.execErr)
+
+				return
+			}
+			require.Zero(t, collector.execOK)
+			require.Equal(t, 1, collector.execErr, "a refused capture is one failed mirror execution")
+		})
+	}
+}
+
+// TestMirrorReplayer_Admission_NilPointerAndPanickingArgument asserts that admitting a failed mirror write to the
+// mirror replayer on the mirror worker neither panics nor loses the outcome,
+// for a nil pointer argument and for an argument whose marshaler panics.
+func TestMirrorReplayer_Admission_NilPointerAndPanickingArgument(t *testing.T) {
+	for _, tt := range admissionRows() {
+		t.Run(tt.name, func(t *testing.T) {
+			mirrorSession := newMockSession()
+			mirrorSession.execErr = errors.New("mirror cluster down")
+			mirrorTarget, err := NewCQLClient(mirrorSession, nil)
+			require.NoError(t, err)
+			t.Cleanup(mirrorTarget.Close)
+
+			recorder := newAdmissionRecorder(t)
+			dropped := make(chan error, 4)
+			events := make(chan types.ClusterEvent, 4)
+			client, err := NewCQLClient(newMockSession(), nil,
+				WithMirror(mirrorTarget, mirror.WithWorkers(1)),
+				WithMirrorReplayer(recorder),
+				WithOnReplayDropped(func(_ types.ReplayPayload, err error) { dropped <- err }),
+				WithOnClusterEvent(func(ev types.ClusterEvent) {
+					if ev.Kind == types.EventMirrorReplayDropped {
+						events <- ev
+					}
+				}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+
+			require.NoError(t, client.Query("INSERT INTO t (k) VALUES (?)", tt.arg).Mirror().ExecContext(t.Context()))
+			first := recorder.next(t)
+
+			// Close stops the mirror engine and the event dispatcher, so nothing can be admitted or reported after it returns.
+			client.Close()
+			recorder.requireAdmittedOnce(t, tt, first)
+			requireDropReports(t, dropped, tt)
+			if tt.wantErr == nil {
+				require.Empty(t, events)
+
+				return
+			}
+			require.Len(t, events, 1, "a refused admission emits one mirror-replay-dropped event")
+			require.ErrorIs(t, (<-events).Err, tt.wantErr)
+		})
+	}
+}
