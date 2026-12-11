@@ -185,7 +185,8 @@ type ClientConfig struct {
 	// See [Query.FallbackRead] for the full list of eligible methods.
 	//
 	// FallbackRead is best-effort: if the alternative cluster is unreachable,
-	// callers receive [ErrNotFound] (not the network error). See
+	// callers receive a not-found, [ErrNotFoundUnconfirmed], which wraps
+	// [ErrNotFound] (not the network error). See
 	// [Query.FallbackRead] for full semantics.
 	//
 	// Default: false (opt-in per query or per context).
@@ -1351,7 +1352,8 @@ func WithFallbackReadOnDrainingCluster(enabled bool) Option {
 // best-effort attempt on the other cluster.
 //
 // Important: FallbackRead is best-effort. If the alternative cluster is
-// unreachable, the caller receives [ErrNotFound] (the healthy cluster's answer),
+// unreachable, the caller receives the healthy cluster's not-found as
+// [ErrNotFoundUnconfirmed], which wraps [ErrNotFound],
 // not the network error. Health metrics and failure tracking are still recorded
 // on the unreachable cluster internally. See [Query.FallbackRead] for details.
 //

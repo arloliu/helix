@@ -35,3 +35,6 @@
 ## 2026-11-14
 * **Update**: [Observation hub](/root/observation-hub.md) adds the invariant that a `Query.ScanVerified` callback's verdict is read after its leg was reported as a success,
   so a rejected row is never an observation.
+
+## 2026-11-15
+* **Creation**: [Not-found folding](/root/not-found-folding.md) records the sites that produce a single-row read's not-found and which of them return `ErrNotFoundUnconfirmed`.

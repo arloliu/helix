@@ -569,7 +569,36 @@ var (
 	// health failure — Helix never records this as a read error or failover trigger.
 	//
 	// Use [IsNotFound] to check for this error, or errors.Is(err, ErrNotFound).
+	// A read that could not get an answer from the other cluster returns
+	// [ErrNotFoundUnconfirmed], which wraps this error.
 	ErrNotFound = errors.New("helix: not found")
+
+	// ErrNotFoundUnconfirmed indicates a not-found that only one cluster
+	// answered: Helix meant to read the other cluster as well and got no
+	// answer from it.
+	//
+	// A read returns it in place of [ErrNotFound] when the selected cluster
+	// failed and the cluster the read failed over to has no row,
+	// or when the selected cluster has no row and the second read of a
+	// FallbackRead or a Query.ScanVerified failed,
+	// or was not made because an open circuit breaker vetoes that cluster.
+	// The row may exist on the cluster that did not answer,
+	// so a caller for which "missing" and "not yet readable" differ retries later.
+	//
+	// It wraps ErrNotFound: [IsNotFound] and errors.Is(err, ErrNotFound)
+	// report true for it, so a caller that does not care needs no change.
+	// A caller that does checks errors.Is(err, ErrNotFoundUnconfirmed) first.
+	//
+	// It is not returned when Helix did not mean to ask the other cluster:
+	// a read without FallbackRead,
+	// an alternative that is draining,
+	// or one an AllowedClusters override excludes.
+	// So a read without FallbackRead can return it only after a failover:
+	// when the selected cluster is merely behind and answers "no row",
+	// the result is a plain ErrNotFound.
+	// SliceMap and SliceScan report an empty result as no error,
+	// so they cannot carry it.
+	ErrNotFoundUnconfirmed = fmt.Errorf("%w (unconfirmed: the other cluster did not answer)", ErrNotFound)
 
 	// ErrRowLimitExceeded indicates that a bounded multi-row read exceeded
 	// its row limit (per-query MaxRows or Config.DefaultMaxRows).

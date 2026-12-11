@@ -841,8 +841,10 @@ func (c *CQLClient) tryFallbackCluster(
 	}
 
 	// Data sentinels (ErrNotFound, ErrRowLimitExceeded) and caller-context
-	// errors propagate as-is — none describes a cluster fault, so we do not
-	// record health and we do not wrap them in DualClusterError.
+	// errors describe no cluster fault, so we do not record health and we do
+	// not wrap them in DualClusterError.
+	// A not-found is reported as unconfirmed: the selected cluster failed, so
+	// only this one answered.
 	// ErrRowLimitExceeded reaching this site means the failover cluster
 	// also exceeded the application cap; the caller wants to see that, not
 	// a wrapped two-cluster error.
@@ -850,6 +852,9 @@ func (c *CQLClient) tryFallbackCluster(
 	// fault either, but the alternative answered, so it counts one read
 	// error and the caller still sees what both legs returned.
 	kind := classifyReadErr(ctx, err)
+	if kind == readNotFound {
+		return types.ErrNotFoundUnconfirmed
+	}
 	if !kind.isReadError() {
 		return err
 	}
@@ -950,10 +955,13 @@ func (o fallbackReadOptions) trigger() string {
 //
 // Returns:
 //   - nil when the alternative cluster has the data (divergence metric emitted)
-//   - types.ErrNotFound when both clusters confirm the row is absent, OR when
-//     the alternative cluster is unreachable AND opts.propagateAltErr did not
-//     opt into propagation (health metrics are still recorded on the
-//     unreachable cluster)
+//   - types.ErrNotFound when both clusters confirm the row is absent, or when
+//     the alternative is not asked on an operator's instruction (draining,
+//     or fenced off by an override)
+//   - types.ErrNotFoundUnconfirmed, which wraps ErrNotFound, when the
+//     alternative is vetoed by an open breaker, or is unreachable AND
+//     opts.propagateAltErr did not opt into propagation (health metrics are
+//     still recorded on the unreachable cluster)
 //   - the alt's error verbatim when opts.propagateAltErr returns true, or
 //     when the caller's context ended during the probe
 //   - the caller's context error when it had already ended before the probe
@@ -991,9 +999,10 @@ func (c *CQLClient) executeFallbackRead(
 			return types.ErrNotFound
 		}
 	}
-	// A vetoed alternative is skipped the same way: its breaker is open.
+	// A vetoed alternative is skipped too, but its open breaker is a fault
+	// rather than an operator's instruction, so the not-found is unconfirmed.
 	if c.routeVetoed(alternativeCluster) {
-		return types.ErrNotFound
+		return types.ErrNotFoundUnconfirmed
 	}
 
 	c.config.Logger.Debug("fallback read: selected cluster returned "+opts.trigger()+", trying alternative",
@@ -1080,5 +1089,5 @@ func (c *CQLClient) executeFallbackRead(
 		"error", err.Error(),
 	)
 
-	return types.ErrNotFound
+	return types.ErrNotFoundUnconfirmed
 }

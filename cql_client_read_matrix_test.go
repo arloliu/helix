@@ -665,6 +665,7 @@ func TestFallbackReadAlternativeRejectsStatement(t *testing.T) {
 	obs, err := observeSessions(t, entryScan, outcomeNotFound, modeFallback, primary, alternative)
 
 	require.ErrorIs(t, err, types.ErrNotFound)
+	require.ErrorIs(t, err, types.ErrNotFoundUnconfirmed, "the alternative did not say whether it has the row")
 	require.NotErrorIs(t, err, types.ErrStatementRejected, "the probe's rejection stays folded")
 	require.Equal(t, readObservation{
 		err:          errNotFound,

@@ -225,6 +225,15 @@ type Query interface {
 	// would cause reads to fail during single-cluster outages for rows that
 	// genuinely do not exist.
 	//
+	// That not-found is [ErrNotFoundUnconfirmed], which wraps [ErrNotFound]:
+	// only one cluster answered, and the row may exist on the other.
+	// The same error is returned when the alternative is not asked because
+	// an open circuit breaker vetoes it,
+	// and when a read fails over from a failed cluster to one that has no row.
+	// A draining alternative, or one an AllowedClusters override excludes,
+	// is not asked on the operator's instruction,
+	// and the not-found is then a plain [ErrNotFound].
+	//
 	// Not-found results are never recorded as cluster health failures regardless
 	// of whether FallbackRead is set. FallbackRead only controls whether
 	// a second cluster is attempted after a not-found.
@@ -326,7 +335,11 @@ type Query interface {
 	// and a second read that found nothing, failed,
 	// or was not made because that cluster is draining,
 	// vetoed by an open circuit breaker, or excluded by an override.
-	// When neither cluster has a row the read returns [ErrNotFound].
+	// When the selected cluster has no row and the other yields none either,
+	// the read returns [ErrNotFound].
+	// It is [ErrNotFoundUnconfirmed], which wraps ErrNotFound,
+	// when that second read failed or an open circuit breaker vetoed it,
+	// and when the selected cluster failed and the one failed over to has no row.
 	// A caller whose context ended before the second read gets that
 	// context's error, and the other cluster is not read.
 	//
