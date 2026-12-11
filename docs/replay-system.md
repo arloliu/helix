@@ -128,14 +128,37 @@ type ReplayWorker interface {
 ```
 
 `Stop()` blocks until the worker's in-flight batch returns, and `client.Close()` waits for it in turn.
+Every call waits, including one made while another `Stop()` is in progress,
+so a worker can be stopped from several goroutines,
+and `client.Close()` still closes the sessions only after the worker has stopped.
+When `Stop()` returns, every executor call and every callback of the worker has returned,
+and the goroutines `Start()` registered have exited.
 Both workers cancel the context of the attempt in flight, so `Stop()` returns as soon as the `ExecuteFunc` honours it,
 and neither counts the interrupted attempt as a replay error.
 The NATS worker NAKs the interrupted message for redelivery, so a restarted worker picks it up again;
 the memory worker reports the interrupted payload through `WithOnDrop` with the reason `shutdown`,
 as it does for the payloads still waiting in its queue, because that queue does not survive the process.
-An `ExecuteFunc` that ignores its context still holds `Stop()` for up to `WithExecuteTimeout`.
-A `WithOnDrop` or `WithOnError` callback must not call `Stop()` or the
-client's `Close()`: both wait for the goroutine that invoked the callback.
+`WithExecuteTimeout` bounds an `ExecuteFunc` that honours its context.
+One that ignores its context holds `Stop()` until it returns, however long that takes.
+
+Everything the worker calls synchronously runs on a goroutine that `Stop()` waits for,
+so none of it may call `Stop()` or the client's `Close()`:
+the call would wait for itself, and every other `Stop()` and `Close()` would wait with it.
+
+| Called by the worker | Runs on |
+|---|---|
+| `ExecuteFunc` | The cluster's loop, or a retry-pool goroutine on the memory worker |
+| `WithOnSuccess`, `WithOnError` | The same goroutines as the executor |
+| `WithOnDrop` | The same goroutines, and the shutdown sweep while `Stop()` is waiting |
+| `WithReplayClassifier` | The same goroutines, after a failed attempt under `RetryWhileRetained` |
+| `WithClusterGate` | Both cluster loops, and the retry-pool goroutines on the memory worker |
+| Metrics collector (`WithWorkerMetrics`, or the client's) | Every worker goroutine, the eviction watch included |
+| `WithWorkerLogger` | Every worker goroutine |
+| Event emitter (`SetEventEmitter`) | The eviction watch, inline |
+| `WithOnCorruptMessage` on the NATS replayer | The worker goroutine that fetched the message; the caller's own on a manual `Dequeue` |
+
+To stop from a callback, hand the stop to another goroutine and do not wait for it there.
+`Start()` from a callback is allowed: once a stop has begun, it returns the stopped error.
 
 `Stop()` is terminal for a worker instance. After a worker has been stopped,
 construct a new worker rather than calling `Start()` again.

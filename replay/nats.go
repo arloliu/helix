@@ -374,6 +374,10 @@ func WithMaxDeliver(n int) NATSReplayerOption {
 // Corrupt messages are terminated immediately on the first decode failure —
 // retrying would never succeed since the payload bytes are irrecoverably malformed.
 //
+// The callback runs on the goroutine that fetched the message:
+// a worker goroutine when a [Worker] fetches it, the caller's own on a manual Dequeue.
+// Called from a worker goroutine it must not call [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
+//
 // Parameters:
 //   - fn: Callback receiving the decode error
 //

@@ -906,3 +906,144 @@ func TestMemoryWorker_RecoveryBeforeMaxAttempts(t *testing.T) {
 	assert.Equal(t, int32(3), attempts.Load(), "should stop attempting after first success")
 	assert.Equal(t, int32(0), dropped.Load(), "OnDrop must not fire when payload eventually succeeds")
 }
+
+// awaitClosed fails the test with msg unless ch closes within five seconds.
+func awaitClosed(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+// inBackground runs fn on its own goroutine and returns a channel that closes when fn has returned.
+func inBackground(fn func()) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+
+	return done
+}
+
+// TestWorker_ConcurrentStopWaitsForTheFirst pins that a Stop called
+// while another Stop is waiting returns only once the attempt in flight has.
+func TestWorker_ConcurrentStopWaitsForTheFirst(t *testing.T) {
+	replayer := replay.NewMemoryReplayer(replay.WithQueueCapacity(4))
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	var inFlight atomic.Bool
+	worker := replay.NewMemoryWorker(replayer, func(ctx context.Context, _ types.ReplayPayload) error {
+		inFlight.Store(true)
+		close(entered)
+		<-ctx.Done() // the first Stop cancels the attempt
+		close(cancelled)
+		<-release // the attempt is still unwinding
+		inFlight.Store(false)
+
+		return ctx.Err()
+	})
+	// Registered before Start, releasing first:
+	// a failed assertion still lets the attempt return and the worker stop.
+	releaseAttempt := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(func() {
+		releaseAttempt()
+		awaitClosed(t, inBackground(worker.Stop), "the worker must stop once the attempt is released")
+	})
+	require.NoError(t, worker.Start())
+	enqueueN(t, replayer, 1, types.ClusterA)
+	awaitClosed(t, entered, "the attempt must be in flight before the first Stop")
+
+	firstDone := inBackground(worker.Stop)
+	awaitClosed(t, cancelled, "the first Stop must cancel the attempt")
+
+	var returnedInFlight atomic.Bool
+	secondDone := inBackground(func() {
+		worker.Stop()
+		returnedInFlight.Store(inFlight.Load())
+	})
+	// Nothing fires while the second Stop is still waiting,
+	// so it gets a bounded chance to return early before the attempt is released.
+	select {
+	case <-secondDone:
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseAttempt()
+	awaitClosed(t, firstDone, "the first Stop must return once the attempt has")
+	awaitClosed(t, secondDone, "the second Stop must return once the attempt has")
+	require.False(t, returnedInFlight.Load(), "a second Stop returned while the attempt was still in flight")
+}
+
+// TestWorker_StopJoinsAStartItRaces races Start against Stop on the real backend.
+// It is a stress test: on a broken build it fails some of the time without the race detector and reliably with it.
+// TestWorker_EveryStopWaitsForEachRegisteredGoroutine is the deterministic guard for the same interleaving.
+func TestWorker_StopJoinsAStartItRaces(t *testing.T) {
+	for range 500 {
+		replayer := replay.NewMemoryReplayer(replay.WithQueueCapacity(1))
+		var drops atomic.Int32
+		worker := replay.NewMemoryWorker(replayer, func(context.Context, types.ReplayPayload) error { return nil },
+			replay.WithClusterGate(func(types.ClusterID) bool { return false }),
+			replay.WithOnDrop(func(types.ReplayPayload, error) { drops.Add(1) }),
+		)
+		// Registered before the worker can start, and bounded like every other wait here.
+		t.Cleanup(func() {
+			awaitClosed(t, inBackground(worker.Stop), "the worker must stop")
+		})
+		// The gate keeps the payload queued, so the shutdown sweep reports it:
+		// one drop is the mark that the worker's loops have finished.
+		enqueueN(t, replayer, 1, types.ClusterA)
+		started := inBackground(func() { _ = worker.Start() })
+		stopped := inBackground(worker.Stop)
+		awaitClosed(t, started, "Start must return")
+		awaitClosed(t, stopped, "the racing Stop must return")
+		// Stops the worker if the racing Stop came before the Start.
+		awaitClosed(t, inBackground(worker.Stop), "the final Stop must return")
+
+		require.Equal(t, int32(1), drops.Load(), "Stop returned before the worker's loops had finished")
+		require.False(t, worker.IsRunning())
+	}
+}
+
+// TestWorker_StopWaitsForAnExecutorThatIgnoresItsContext pins that WithExecuteTimeout does not bound Stop:
+// every Stop waits until the executor returns.
+func TestWorker_StopWaitsForAnExecutorThatIgnoresItsContext(t *testing.T) {
+	replayer := replay.NewMemoryReplayer(replay.WithQueueCapacity(4))
+	expired := make(chan struct{})
+	release := make(chan struct{})
+	worker := replay.NewMemoryWorker(replayer, func(ctx context.Context, _ types.ReplayPayload) error {
+		<-ctx.Done() // ExecuteTimeout has passed
+		close(expired)
+		<-release // and the executor does not return for it
+
+		return nil
+	}, replay.WithExecuteTimeout(time.Millisecond))
+	releaseAttempt := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(func() {
+		releaseAttempt()
+		awaitClosed(t, inBackground(worker.Stop), "the worker must stop once the executor is released")
+	})
+	require.NoError(t, worker.Start())
+	enqueueN(t, replayer, 1, types.ClusterA)
+	awaitClosed(t, expired, "the attempt must outlive its ExecuteTimeout")
+
+	first := inBackground(worker.Stop)
+	second := inBackground(worker.Stop)
+	// Nothing fires while a Stop is still waiting,
+	// so both get a bounded chance to return early before the executor is released.
+	var firstEarly, secondEarly bool
+	select {
+	case <-first:
+		firstEarly = true
+	case <-second:
+		secondEarly = true
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseAttempt()
+	awaitClosed(t, first, "the first Stop must return once the executor has")
+	awaitClosed(t, second, "the second Stop must return once the executor has")
+	require.False(t, firstEarly, "a Stop returned while the executor was still running")
+	require.False(t, secondEarly, "a Stop returned while the executor was still running")
+}

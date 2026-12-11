@@ -15,6 +15,9 @@ import (
 // ExecuteFunc is a function that executes a replay payload against a target cluster.
 // It receives the payload and should execute the query against the appropriate cluster.
 // Returns nil on success, error on failure.
+//
+// The worker calls it synchronously on one of its own goroutines,
+// so it must not call [Worker.Stop] (see there).
 type ExecuteFunc func(ctx context.Context, payload types.ReplayPayload) error
 
 // WorkerConfig configures the replay worker.
@@ -204,6 +207,12 @@ func WithMaxRetryDelay(d time.Duration) WorkerOption {
 // It is the outer bound: a worker built on the client's DefaultExecuteFunc
 // bounds each attempt by helix.WithClusterWriteTimeout as well, when that
 // option is set.
+//
+// The timeout ends the attempt's context;
+// it bounds an [ExecuteFunc] that honours its context.
+// The worker calls the executor synchronously and does not abandon it,
+// so an executor that ignores its context holds [Worker.Stop] until it returns,
+// however long that takes.
 func WithExecuteTimeout(d time.Duration) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.ExecuteTimeout = d
@@ -261,17 +270,19 @@ func WithStrictPriority(strict bool) WorkerOption {
 	}
 }
 
-// WithOnSuccess sets the success callback.
+// WithOnSuccess sets the success callback,
+// invoked synchronously on a worker goroutine after a successful replay.
+// It must not call [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
 func WithOnSuccess(fn func(types.ReplayPayload)) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.OnSuccess = fn
 	}
 }
 
-// WithOnError sets the error callback, invoked on the worker goroutine
-// after a failed attempt with the payload, the error, and the attempt
-// number. The callback must not call [Worker.Stop] or the owning client's
-// Close: both wait for the goroutine that invoked it and would deadlock.
+// WithOnError sets the error callback,
+// invoked synchronously on a worker goroutine after a failed attempt with the payload, the error, and the attempt number.
+// It must not call [Worker.Stop] or the owning client's Close:
+// both wait for the goroutine that invoked it and would deadlock (see [Worker.Stop]).
 func WithOnError(fn func(types.ReplayPayload, error, int)) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.OnError = fn
@@ -325,6 +336,8 @@ func WithEvictionWatch() WorkerOption {
 //
 // The predicate must be cheap, non-blocking, and safe for concurrent use.
 // A gate that panics counts as closed.
+// It is called on the worker's goroutines, so it must not call
+// [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
 //
 // Parameters:
 //   - gate: Returns true when replay to the cluster may execute; nil is
@@ -348,10 +361,11 @@ func WithClusterGate(gate func(cluster types.ClusterID) bool) WorkerOption {
 	}
 }
 
-// WithOnDrop sets the drop callback, invoked on the worker goroutine once
-// per payload the worker gives up on. The callback must not call
-// [Worker.Stop] or the owning client's Close: both wait for the goroutine
-// that invoked it and would deadlock.
+// WithOnDrop sets the drop callback,
+// invoked synchronously on a worker goroutine once per payload the worker gives up on,
+// including during the shutdown sweep while [Worker.Stop] is waiting.
+// It must not call [Worker.Stop] or the owning client's Close:
+// both wait for the goroutine that invoked it and would deadlock (see [Worker.Stop]).
 func WithOnDrop(fn func(types.ReplayPayload, error)) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.OnDrop = fn
@@ -369,6 +383,9 @@ func WithOnDrop(fn func(types.ReplayPayload, error)) WorkerOption {
 // nil: it is ignored so [finalizeWorkerConfig] can still install the
 // Nop fallback, instead of the config being left holding an interface
 // value that panics on first use.
+//
+// The collector is called on every worker goroutine,
+// so it must not call [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
 func WithWorkerMetrics(m types.MetricsCollector) WorkerOption {
 	return func(c *WorkerConfig) {
 		if typeutil.IsNilInterface(m) {
@@ -384,6 +401,9 @@ func WithWorkerMetrics(m types.MetricsCollector) WorkerOption {
 // A typed-nil l is ignored for the same reason described in
 // [WithWorkerMetrics]: it leaves the config free to fall back to the Nop
 // logger instead of storing an unusable interface value.
+//
+// The logger is called on every worker goroutine,
+// so it must not call [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
 func WithWorkerLogger(l types.Logger) WorkerOption {
 	return func(c *WorkerConfig) {
 		if typeutil.IsNilInterface(l) {
@@ -414,12 +434,22 @@ type Worker struct {
 	running    atomic.Bool
 	stopped    atomic.Bool
 	emitter    atomic.Pointer[types.ClusterEventEmitter] // installed by SetEventEmitter
+
+	// lifecycle guards the Start and Stop transitions;
+	// it is never held across the wait for the worker's goroutines,
+	// so a callback can still call Start during a stop and get its error.
+	lifecycle sync.Mutex
+	// stopDone is non-nil once a Stop has begun,
+	// and is closed when that Stop has joined the goroutines Start registered.
+	stopDone chan struct{}
 }
 
 // SetEventEmitter installs the emitter the worker's cluster events are
 // delivered to (today [types.EventReplayEvicted] from the eviction watch);
 // nil disables emission. helix.NewCQLClient calls it with the client's
 // dispatcher before Start.
+// The eviction watch calls the emitter inline on a worker goroutine,
+// so it must not call [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
 //
 // Parameters:
 //   - em: The event emitter
@@ -486,6 +516,12 @@ func (w *Worker) Start() error {
 	if w.backend == nil {
 		return errors.New("helix: worker is not initialized")
 	}
+
+	// Marking the worker running and registering its goroutines happen under one lock,
+	// so a Stop never sees a running worker with nothing to wait for.
+	w.lifecycle.Lock()
+	defer w.lifecycle.Unlock()
+
 	if w.stopped.Load() {
 		return errors.New("helix: worker has been stopped")
 	}
@@ -514,16 +550,43 @@ func (w *Worker) Start() error {
 
 // Stop gracefully stops the worker.
 //
-// It signals all goroutines to stop and waits for them to finish processing
-// their current batch. This method blocks until all workers have stopped.
+// It signals the worker's goroutines to stop and waits for them to finish their current work.
+// Every call, the first or one made while another Stop is in progress,
+// returns only when every executor call and every callback of the worker has returned
+// and the goroutines Start registered have exited.
+// A Stop before Start does nothing;
+// a Stop after a completed Stop returns at once.
+//
+// Stop must not be called from anything the worker calls synchronously:
+// the [ExecuteFunc], a callback such as [WithOnDrop], the cluster gate,
+// the metrics collector, the logger or the event emitter.
+// Stop waits for the goroutine that made the call, so it never returns,
+// and neither does any other Stop or the owning client's Close.
+// To stop from a callback, hand the Stop to another goroutine and do not wait for it there.
+// [Worker.Start] from a callback is allowed:
+// once a stop has begun it returns the stopped error.
 func (w *Worker) Stop() {
-	if !w.running.CompareAndSwap(true, false) {
+	w.lifecycle.Lock()
+	if done := w.stopDone; done != nil {
+		// A stop is in progress or has finished: wait for it.
+		w.lifecycle.Unlock()
+		<-done
+
 		return
 	}
+	if !w.running.CompareAndSwap(true, false) {
+		w.lifecycle.Unlock()
 
+		return
+	}
+	done := make(chan struct{})
+	w.stopDone = done
 	w.stopped.Store(true)
 	close(w.stopCh)
+	w.lifecycle.Unlock()
+
 	w.wg.Wait()
+	close(done)
 }
 
 // IsRunning returns whether the worker is currently running.

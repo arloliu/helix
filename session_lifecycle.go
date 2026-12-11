@@ -287,9 +287,10 @@ func (c *CQLClient) IsDraining(cluster ClusterID) bool {
 // event handler, it would wait for the write that invoked it.
 //
 // Close DOES wait for the configured ReplayWorker to finish via its Stop()
-// method, which blocks until the worker's in-flight batch returns.
-// Bound that batch's wall time via the worker's own timeouts if you need
-// a hard upper bound on Close latency.
+// method, which blocks until the worker's in-flight batch returns,
+// also when another goroutine is already stopping the same worker.
+// The worker's own timeouts bound an executor that honours its context;
+// Close waits for as long as an executor or a worker callback takes to return.
 //
 // Close waits for both recovery probe loops to return.
 // A loop in the middle of a probe call is not interrupted by the
@@ -306,6 +307,8 @@ func (c *CQLClient) IsDraining(cluster ClusterID) bool {
 // (replay.WithOnDrop, replay.WithOnError, mirror.WithOnDrop,
 // mirror.WithOnError) must not call Close either: Close waits for the
 // worker that invoked it.
+// The same holds for everything a replay worker calls synchronously;
+// replay.Worker.Stop lists it.
 //
 // A concurrent Close returns once the first one has finished.
 //
