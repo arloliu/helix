@@ -766,6 +766,8 @@ collectors implementing `types.ReplayStreamMetrics` instead:
   terminated at once; the worker logs it at `Error` with the stream sequence
   and the replayer's `WithOnCorruptMessage` callback still runs.
   `cluster` is the consumer's cluster, known even when the payload is not.
+  A message that declares more than 65535 batch statements is counted and terminated here too;
+  its error is msgp's bare "configured reader limit exceeded", which does not name the field.
 - `{prefix}_replay_term_failed_total{cluster}`: the server refused a `Term`.
   Under `RetryBounded` a refused `Term` on the last permitted delivery is
   still recorded as a `max_attempts` drop, because the server will not
@@ -960,6 +962,10 @@ arguments use encodings it knows: varint, decimal, inet, and duration
 arguments are new in version 2, and an older worker cannot bind them, so
 it retries and finally drops such a message.
 Keep publishers on the previous release until every worker is upgraded.
+Both replayers refuse a batch of more than 65535 statements at enqueue, the drivers' own batch limit,
+and a worker terminates a stored message that declares more as corrupt as soon as it decodes it.
+That decode limit protects only a worker that has it:
+workers share a consumer, so upgrade every worker before relying on it.
 A version 1 message with a zero timestamp is dead-lettered: `DefaultExecuteFunc`
 rejects it with `types.ErrInvalidTimestamp` rather than letting the driver
 stamp it with the current time.

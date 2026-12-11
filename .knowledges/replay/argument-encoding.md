@@ -1,13 +1,14 @@
 ---
 type: Mechanic
 title: Replay argument encoding
-description: The order in which the replay encoder tries each argument, which steps can run caller code, and where a panic raised by that code is caught.
+description: The order in which the replay encoder tries each argument, which steps can run caller code, where a panic raised by that code is caught, and how many batch statements a message may carry.
 tags: [replay, encoding, msgp, admission, nil-pointer]
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-11T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:79e889afdbcca3d3, revision: 9416532}
-  - {resource: replay/validation.go, digest: sha256:d90a30ffa868ac7c, revision: 9416532}
+  - {resource: replay/nats.go, digest: sha256:989aa03bea8dff40, revision: 9416532}
+  - {resource: replay/validation.go, digest: sha256:006e31ad36b50848, revision: 9416532}
+  - {resource: replay/nats_message.go, digest: sha256:a9312062783e2571, revision: 9416532}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
 ---
 
@@ -49,6 +50,13 @@ A deferred recover in `encodeArgs` turns any panic raised under it
 into `types.ErrUnsupportedReplayArg` with a nil result.
 The message names the argument's index, its `%T` and the panic value's `%T`; it formats nothing with `%v`.
 
+The number of statements in a batch is bounded at both ends.
+At admission `validateBatchStatementCount` refuses a batch of more than `maxReplayBatchStatements` (65535, the drivers' batch limit),
+before any argument is encoded; both `validatePayload` and `NATSReplayer.Enqueue` call it, and it counts only when `IsBatch` is set.
+At decode the file-level `//msgp:limit arrays:65535` directive in `replay/nats_message.go` makes the generated
+`UnmarshalMsg` and `DecodeMsg` return the bare `msgp.ErrLimitExceeded` before they size the statement slice,
+which the fetch loop hands to `handleCorrupt` like any other decode error.
+
 # Invariants
 
 - Step 2 sits before every step that can call a method on the argument:
@@ -59,6 +67,9 @@ The message names the argument's index, its `%T` and the panic value's `%T`; it 
 - The loop in `encodeArgs` assigns the index the recover reads;
   a loop variable declared inside the loop would make the error name argument 0.
 - The recover returns a nil result, so bytes appended before the panic never reach a queue or a publish.
+- The decode limit is the file's default for every slice and `[]byte` field the generator decodes directly,
+  so a field of that kind added to `replay/nats_message.go` inherits it; a `msgp.Raw` field and a statement's map header are not capped,
+  and the generated encoders carry no check.
 
 # Failure modes
 
@@ -72,6 +83,9 @@ The message names the argument's index, its `%T` and the panic value's `%T`; it 
 - Nothing recovers on the background goroutines themselves:
   a panic from a caller's `Replayer`, drop handler or mirror error handler still ends the process there.
 
+- The decode limit protects only a worker built with it; an older worker still allocates whatever count a message declares.
+- A misspelt limit directive generates a decoder without the check and prints nothing unless msgp runs with `-v`.
+
 # Where to look
 
 - per-argument dispatch: `replay/nats.go` → `appendArg`
@@ -81,3 +95,5 @@ The message names the argument's index, its `%T` and the panic value's `%T`; it 
 - NATS admission: `replay/nats.go` → `newNATSReplayMessage`
 - memory admission dry run: `replay/validation.go` → `validatePayload`
 - memory admission: `replay/memory.go` → `Enqueue`
+- statement count at admission: `replay/validation.go` → `validateBatchStatementCount`
+- statement count at decode: `replay/nats_message.go` → `natsReplayMessage`

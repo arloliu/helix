@@ -40,6 +40,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tinylib/msgp/msgp"
 
 	"github.com/arloliu/helix/internal/logging"
 	"github.com/arloliu/helix/internal/metrics"
@@ -289,9 +290,10 @@ func (m *fakeMsg) Term() error { return m.termErr }
 // both relative to subsequent Fetch calls.
 type fakeTrackedMsg struct {
 	jetstream.Msg
-	id     int
-	data   []byte
-	events chan testEvent
+	id      int
+	data    []byte
+	events  chan testEvent
+	termErr error // returned by Term, so a test can refuse a termination
 }
 
 func (m *fakeTrackedMsg) Metadata() (*jetstream.MsgMetadata, error) {
@@ -319,7 +321,7 @@ func (m *fakeTrackedMsg) Nak() error {
 func (m *fakeTrackedMsg) Term() error {
 	m.events <- testEvent{kind: "term", id: m.id}
 
-	return nil
+	return m.termErr
 }
 
 // fakeBatchWithMessagesAndError builds a jetstream.MessageBatch that yields n
@@ -851,4 +853,65 @@ func TestNATSBackendStartSettlesMessagesBeforeBackingOffOnPartialFetchError(t *t
 		fetch2 := recvEvent(t, fx.events, "second Fetch")
 		require.Equal(t, "fetch", fetch2.kind)
 	})
+}
+
+// TestFetch_TerminatesBatchAboveTheLimit asserts that a fetched message declaring more batch statements
+// than the decoder allows is terminated as corrupt and reported, while a valid message fetched with it is returned.
+func TestFetch_TerminatesBatchAboveTheLimit(t *testing.T) {
+	oversized := batchOfStatements(maxReplayBatchStatements + 1)
+	oversizedData, err := oversized.MarshalMsg(nil)
+	require.NoError(t, err)
+	valid := makeSimpleNATSMsg(t, "INSERT", "v")
+	validData, err := valid.MarshalMsg(nil)
+	require.NoError(t, err)
+
+	for name, termErr := range map[string]error{"Term accepted": nil, "Term refused": errors.New("term refused")} {
+		t.Run(name, func(t *testing.T) {
+			events := make(chan testEvent, 4)
+			ch := make(chan jetstream.Msg, 2)
+			ch <- &fakeTrackedMsg{id: 1, data: oversizedData, events: events, termErr: termErr}
+			ch <- &fakeTrackedMsg{id: 2, data: validData, events: events}
+			close(ch)
+			consumer := &fakeFetchConsumer{batches: []jetstream.MessageBatch{&fakeMessageBatch{ch: ch}}}
+			replayer := newReplayerWithFakeConsumer("c", consumer)
+			var callbackErrs []error
+			replayer.config.OnCorruptMessage = func(err error) { callbackErrs = append(callbackErrs, err) }
+
+			counter := &streamCounter{}
+			cfg := newTestNATSBackendConfig()
+			cfg.Metrics = counter
+			_ = newNATSWorkerWithConfig(cfg, replayer, func(context.Context, types.ReplayPayload) error { return nil }, nil)
+			// Wrap the worker's observer to see what it is given.
+			workerObserver := *replayer.corrupt.Load()
+			var decodeErrs, termErrs []error
+			replayer.setCorruptObserver(func(cluster types.ClusterID, seq uint64, decodeErr, termErr error) {
+				decodeErrs = append(decodeErrs, decodeErr)
+				termErrs = append(termErrs, termErr)
+				workerObserver(cluster, seq, decodeErr, termErr)
+			})
+
+			got, err := replayer.fetchReplayMessages(t.Context(), types.ClusterA, "c", consumer, 10)
+			require.NoError(t, err)
+
+			require.Len(t, got, 1, "only the valid message is returned")
+			require.Equal(t, "INSERT", got[0].Payload.Query)
+			require.Len(t, events, 1, "exactly one settlement")
+			require.Equal(t, testEvent{kind: "term", id: 1}, <-events)
+
+			require.Len(t, decodeErrs, 1)
+			require.ErrorIs(t, decodeErrs[0], msgp.ErrLimitExceeded)
+			require.Len(t, callbackErrs, 1)
+			require.ErrorIs(t, callbackErrs[0], msgp.ErrLimitExceeded)
+			require.Equal(t, int32(1), counter.corrupt.Load())
+			if termErr == nil {
+				require.NoError(t, termErrs[0])
+				require.Zero(t, counter.termFailed.Load())
+
+				return
+			}
+			require.ErrorIs(t, termErrs[0], termErr)
+			require.ErrorIs(t, callbackErrs[0], termErr)
+			require.Equal(t, int32(1), counter.termFailed.Load())
+		})
+	}
 }

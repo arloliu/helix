@@ -26,6 +26,7 @@ package replay
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,7 +45,8 @@ import (
 // a ready-to-use JetStream context. Both the connection and the server are
 // registered for cleanup with t.Cleanup. This mirrors testutil.StartEmbeddedNATS
 // but lives here to avoid the testutil → helix → replay import cycle.
-func startNATSForTest(t *testing.T) jetstream.JetStream {
+// Each configure function adjusts the server options before the server starts.
+func startNATSForTest(t *testing.T, configure ...func(*server.Options)) jetstream.JetStream {
 	t.Helper()
 
 	opts := &server.Options{
@@ -52,6 +54,9 @@ func startNATSForTest(t *testing.T) jetstream.JetStream {
 		Port:      -1, // random available port
 		JetStream: true,
 		StoreDir:  t.TempDir(),
+	}
+	for _, c := range configure {
+		c(opts)
 	}
 
 	ns, err := server.NewServer(opts)
@@ -685,4 +690,115 @@ func TestDequeueByPriorityCorruptPathTermsAndInvokesCallback(t *testing.T) {
 				"OnCorruptMessage callback must be invoked once per corrupt message")
 		})
 	}
+}
+
+// batchPayload returns a payload with n minimal statements, so that 65535 of them fit in one NATS message.
+func batchPayload(n int, isBatch bool) types.ReplayPayload {
+	stmts := make([]types.BatchStatement, n)
+	for i := range stmts {
+		stmts[i].Query = "Q"
+	}
+
+	return types.ReplayPayload{TargetCluster: types.ClusterA, IsBatch: isBatch, Timestamp: 1, BatchStatements: stmts}
+}
+
+// bothAdmissions is what a memory replayer and a NATS replayer did with the same payload.
+type bothAdmissions struct {
+	memErr, natsErr     error
+	memLen, natsPending int
+	nats                *NATSReplayer
+}
+
+// enqueueOnBoth enqueues payload on a fresh memory replayer and a fresh NATS replayer
+// and reports both results with what each one holds afterwards.
+// The NATS server allows 8 MiB messages, so a result depends on the statement count and not on the default 1 MiB payload limit.
+func enqueueOnBoth(t *testing.T, payload types.ReplayPayload) bothAdmissions {
+	t.Helper()
+
+	memory := NewMemoryReplayer()
+	t.Cleanup(memory.Close)
+	got := bothAdmissions{memErr: memory.Enqueue(t.Context(), payload)}
+	got.memLen = memory.Len()
+
+	js := startNATSForTest(t, func(o *server.Options) { o.MaxPayload = 8 << 20 })
+	got.nats = newTestReplayer(t, js, "batch-limit", "batch.limit")
+	got.natsErr = got.nats.Enqueue(t.Context(), payload)
+	var err error
+	got.natsPending, err = got.nats.Pending(t.Context())
+	require.NoError(t, err)
+
+	return got
+}
+
+func TestReplayers_RefuseBatchAboveTheLimit(t *testing.T) {
+	t.Run("65536 statements in a batch", func(t *testing.T) {
+		got := enqueueOnBoth(t, batchPayload(maxReplayBatchStatements+1, true))
+		require.Error(t, got.memErr)
+		require.Error(t, got.natsErr)
+		require.Equal(t, got.memErr.Error(), got.natsErr.Error(), "both replayers give the same answer")
+		require.Contains(t, got.memErr.Error(), strconv.Itoa(maxReplayBatchStatements))
+		require.Zero(t, got.memLen)
+		require.Zero(t, got.natsPending)
+	})
+
+	t.Run("65535 statements in a batch", func(t *testing.T) {
+		got := enqueueOnBoth(t, batchPayload(maxReplayBatchStatements, true))
+		require.NoError(t, got.memErr)
+		require.NoError(t, got.natsErr)
+		require.Equal(t, 1, got.memLen)
+		require.Equal(t, 1, got.natsPending)
+
+		msgs, err := got.nats.Dequeue(t.Context(), types.ClusterA, 1)
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+		require.Len(t, msgs[0].Payload.BatchStatements, maxReplayBatchStatements)
+		require.NoError(t, msgs[0].Ack())
+	})
+
+	t.Run("65536 statements on a payload that is not a batch", func(t *testing.T) {
+		got := enqueueOnBoth(t, batchPayload(maxReplayBatchStatements+1, false))
+		require.NoError(t, got.memErr)
+		require.NoError(t, got.natsErr)
+		require.Equal(t, 1, got.memLen)
+		require.Equal(t, 1, got.natsPending)
+	})
+}
+
+func TestReplayers_RefuseBatchAboveTheLimitBeforeEncodingAnyArgument(t *testing.T) {
+	payload := batchPayload(maxReplayBatchStatements+1, true)
+	payload.Args = []any{&nilErrorMsg{s: "x"}}
+	payload.BatchStatements[0].Args = []any{&nilErrorMsg{s: "x"}}
+	nilErrorMsgCalls.Store(0)
+
+	got := enqueueOnBoth(t, payload)
+	require.Error(t, got.memErr)
+	require.Error(t, got.natsErr)
+	require.Zero(t, nilErrorMsgCalls.Load(), "no argument is encoded for a refused batch")
+	require.Zero(t, got.memLen)
+	require.Zero(t, got.natsPending)
+}
+
+// TestAdmission_StatementArgsOnANonBatchPayload_MemoryChecksThemAndNATSDropsThem pins an existing difference:
+// statements on a payload that is not a batch are checked by the memory replayer
+// and neither checked nor published by the NATS replayer.
+func TestAdmission_StatementArgsOnANonBatchPayload_MemoryChecksThemAndNATSDropsThem(t *testing.T) {
+	payload := types.ReplayPayload{
+		TargetCluster:   types.ClusterA,
+		Query:           "INSERT INTO t (k) VALUES (?)",
+		Args:            []any{"k"},
+		Timestamp:       1,
+		BatchStatements: []types.BatchStatement{{Query: "INSERT", Args: []any{struct{ A int }{A: 1}}}},
+	}
+
+	got := enqueueOnBoth(t, payload)
+	require.ErrorIs(t, got.memErr, types.ErrUnsupportedReplayArg)
+	require.Zero(t, got.memLen)
+	require.NoError(t, got.natsErr)
+	require.Equal(t, 1, got.natsPending)
+
+	msgs, err := got.nats.Dequeue(t.Context(), types.ClusterA, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Empty(t, msgs[0].Payload.BatchStatements)
+	require.NoError(t, msgs[0].Ack())
 }

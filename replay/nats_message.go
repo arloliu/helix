@@ -10,6 +10,9 @@ import (
 
 //go:generate go run -modfile=../linter.go.mod github.com/tinylib/msgp -unexported -file $GOFILE
 
+// File-wide default decode cap for generated slice and []byte fields, later ones included; msgp.Raw fields are not capped.
+//msgp:limit arrays:65535
+
 // replayEnvelopeVersion is the envelope version this publisher emits.
 // Version 1 messages carry no version field and no consistency levels.
 // Decoding is tolerant in both directions: a worker ignores fields it does

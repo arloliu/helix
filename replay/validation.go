@@ -11,6 +11,10 @@ import (
 	"github.com/arloliu/helix/types"
 )
 
+// maxReplayBatchStatements is the most statements a replayed batch may carry.
+// It is the drivers' own batch limit, and the envelope decoder refuses a message that declares more.
+const maxReplayBatchStatements = 65535
+
 const (
 	memoryReplayerComponent = "replay.MemoryReplayer"
 	natsReplayerComponent   = "replay.NATSReplayer"
@@ -204,13 +208,20 @@ func validateNATSSubjectPrefix(prefix string) error {
 	return nil
 }
 
-// validatePayload rejects a payload whose target cluster is unknown or
-// whose arguments the replay wire format cannot carry, so both replayers
-// give the same answer at enqueue regardless of which one is configured.
+// validatePayload rejects a payload whose target cluster is unknown,
+// a batch with more statements than a replay message may carry,
+// or a payload whose arguments the replay wire format cannot carry.
 // Encodability has exactly one definition, the encoder itself: the memory
 // backend runs it as a dry run.
+// Both replayers give the same answer for a batch.
+// For a payload that is not a batch they differ:
+// this checks the arguments of its statements too,
+// while the NATS replayer neither encodes nor publishes those statements.
 func validatePayload(payload types.ReplayPayload) error {
 	if err := validateTargetCluster(payload.TargetCluster); err != nil {
+		return err
+	}
+	if err := validateBatchStatementCount(payload); err != nil {
 		return err
 	}
 	if _, err := encodeArgs(payload.Args); err != nil {
@@ -223,6 +234,18 @@ func validatePayload(payload types.ReplayPayload) error {
 	}
 
 	return nil
+}
+
+// validateBatchStatementCount rejects a batch with more statements than a replay message may carry,
+// so a publisher never stores a message its own workers refuse to decode.
+// It runs before any argument is encoded.
+func validateBatchStatementCount(payload types.ReplayPayload) error {
+	if !payload.IsBatch || len(payload.BatchStatements) <= maxReplayBatchStatements {
+		return nil
+	}
+
+	return fmt.Errorf("helix: replay batch has %d statements, the maximum is %d",
+		len(payload.BatchStatements), maxReplayBatchStatements)
 }
 
 // validateTargetCluster rejects a replay payload whose TargetCluster is

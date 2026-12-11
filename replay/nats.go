@@ -515,6 +515,9 @@ func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload)
 	if err := validateTargetCluster(payload.TargetCluster); err != nil {
 		return err
 	}
+	if err := validateBatchStatementCount(payload); err != nil {
+		return err
+	}
 
 	msg, err := newNATSReplayMessage(payload)
 	if err != nil {

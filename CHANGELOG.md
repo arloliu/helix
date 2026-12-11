@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   During a rolling upgrade, the same payload published by an old and a new process within the duplicate window is stored twice.
   Helix publishes each failed leg once, so that takes an application that re-enqueues a payload,
   or the same write with a caller-set timestamp issued from processes of both versions.
+- **A batch of more than 65535 statements is refused at enqueue**, the drivers' own batch limit.
+  Both bundled replayers return an error,
+  and the write is reported as a dropped replay, or as a failed mirror write for a mirror publisher.
+  Such a batch used to be stored and then fail at execution with `ErrTooManyStmts`.
+  A NATS worker terminates a stored message that declares more statements as corrupt when it decodes it,
+  and reports it through `WithOnCorruptMessage` and the corrupt-message counter.
+  That decode limit protects only an upgraded worker, so upgrade every worker before relying on it.
 
 ### Fixed
 
@@ -49,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every nil pointer is now replayed as NULL, which is how both drivers bind it.
 - **A `*time.Time` in a zone whose offset has a seconds part replays as its instant.**
   It was carried as 16 bytes that neither driver binds to a timestamp, so its replay could never execute.
+- **A replay message's declared batch length is checked before it is allocated.**
+  A NATS worker allocated every statement a message declared before reading the first one,
+  so a 23-byte message declaring 2^32-1 statements asked for about 160 GiB.
 
 ## [1.12.0] — 2026-11-14
 
