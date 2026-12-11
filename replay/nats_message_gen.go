@@ -6,6 +6,11 @@ import (
 	"github.com/tinylib/msgp/msgp"
 )
 
+// Size limits for msgp deserialization
+const (
+	z1b851a4blimitArrays = 65535
+)
+
 // DecodeMsg implements msgp.Decodable
 func (z *batchStatement) DecodeMsg(dc *msgp.Reader) (err error) {
 	var field []byte
@@ -203,6 +208,10 @@ func (z *natsReplayMessage) DecodeMsg(dc *msgp.Reader) (err error) {
 			zb0002, err = dc.ReadArrayHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "BatchStatements")
+				return
+			}
+			if zb0002 > z1b851a4blimitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.BatchStatements) >= int(zb0002) {
@@ -593,6 +602,10 @@ func (z *natsReplayMessage) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "BatchStatements")
+				return
+			}
+			if zb0002 > z1b851a4blimitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.BatchStatements) >= int(zb0002) {

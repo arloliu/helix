@@ -41,3 +41,4 @@
 
 ## 2026-12-11
 * **Creation**: [Replay argument encoding](/replay/argument-encoding.md) records the order of checks in `appendArg`, the nil-pointer check before any caller method, the `*time.Time` case, and the recover in `encodeArgs`.
+* **Update**: [Replay argument encoding](/replay/argument-encoding.md) adds the batch statement limit, checked at admission before any argument is encoded and at decode by the file-level msgp limit directive.
