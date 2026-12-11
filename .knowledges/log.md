@@ -48,3 +48,9 @@
   so it relies on a `Stop` that finds another stop in progress waiting for it; `replay/worker.go` is now cited.
 * **Update**: [Observation hub](/root/observation-hub.md), [Replay argument encoding](/replay/argument-encoding.md) and [Cluster gate](/replay/cluster-gate.md) refresh digests only;
   the edits to `session_lifecycle.go`, `replay/nats.go` and `replay/worker.go` are doc comments and the worker's `Start` and `Stop`, which those entries do not describe.
+* **Update**: [Cluster gate](/replay/cluster-gate.md) records how the retained scheduler handles a parked item that falls due:
+  `reparked` keeps it on the scheduler goroutine and reuses a closed answer per cluster for one `PollInterval`,
+  and `runRetained` checks for shutdown on every pass.
+  The reopening invariant now states a due time, the scheduler joins the list of gate callers,
+  and the `replay/memory_worker.go` and `replay/memory.go` digests are refreshed for priority-configuration changes the entry does not describe.
+* **Update**: [Client lifecycle order](/root/client-lifecycle-order.md) refreshes the `replay/worker.go` digest; the edit is a doc comment.

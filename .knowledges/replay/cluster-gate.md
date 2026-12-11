@@ -4,12 +4,12 @@ title: Cluster gate
 description: How a replay worker holds execution back per cluster without spending attempts, retry windows, or NATS delivery budget, and what the client feeds into that gate.
 tags: [replay, drain, worker, degraded]
 status: draft
-generated: {by: "claude/opus-5.5", at: 2026-09-24T00:00:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/worker.go, digest: sha256:e581d6dad168fdcd, revision: 9416532}
-  - {resource: replay/memory_worker.go, digest: sha256:be7d973871ab0fbf, revision: 6d03193}
-  - {resource: replay/memory_retained.go, digest: sha256:63bfa5172d68dfdd, revision: 6d03193}
-  - {resource: replay/memory.go, digest: sha256:11fc60209e78cf28, revision: 6d03193}
+  - {resource: replay/worker.go, digest: sha256:7556fa6422a6d434, revision: 9416532}
+  - {resource: replay/memory_worker.go, digest: sha256:7d991eff87fff77b, revision: 9416532}
+  - {resource: replay/memory_retained.go, digest: sha256:1f89f1568b1bec61, revision: 9416532}
+  - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
   - {resource: replay/nats_worker.go, digest: sha256:e888ae3e8ddf16c8, revision: 6d03193}
   - {resource: wiring.go, digest: sha256:56554ceeda09d27e, revision: 6d03193}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 6d03193}
@@ -32,6 +32,16 @@ which calls `(*MemoryReplayer).requeue` rather than `Enqueue`:
 the worker still holds the payload's capacity slot, so no slot is reserved and the requeue cannot fail admission.
 Under `RetryWhileRetained` it is instead parked in the retained scheduler with `gatedSince` set;
 when it finally runs, `firstAt` is moved forward by the parked time so the retry window is not consumed.
+`park` makes the item due one `PollInterval` later.
+When a parked item falls due, `runRetained` hands it to `reparked` on the scheduler goroutine instead of the retry pool:
+while the cluster's gate is closed the item goes straight back into the heap,
+and the closed answer is kept in a per-cluster `closedUntil` map for one `PollInterval`,
+so every parked item of that cluster falling due inside the interval is re-pushed with the same due time and the gate is not asked again.
+A permitted answer is not remembered:
+the item goes to the pool, and `attemptRetained` asks the gate once more before it executes.
+`reparked` touches neither `attempts` nor the window fields,
+and an item without `gatedSince` (a retry that was never refused) skips it.
+Because a re-parked item never leaves the loop, `runRetained` checks `stopping` at the top of every pass, before it pops anything.
 A bounded retry waits in `waitUngated`, polling every `PollInterval`, without counting an attempt.
 
 The NATS loop skips the fetch for a gated cluster so messages stay server-side.
@@ -62,9 +72,12 @@ so a `ForceDegrade` in progress can be seen as degraded-and-unlatched for one `P
 
 - A gated payload never reaches the executor, never counts an attempt, and never consumes a delivery.
 - A cluster's gate is never consulted by the sibling cluster's dequeue loop.
-  It is consulted by its own loop and, on the memory backend, by the retry goroutines holding that cluster's payloads (`waitUngated`, `attemptRetained`).
-- Reopening is observed within `PollInterval`.
-- Every gate wait selects on `stopCh`, so `Worker.Stop` cannot hang on a closed gate.
+  It is consulted by its own loop and, on the memory backend, by the retry goroutines holding that cluster's payloads (`waitUngated`, `attemptRetained`)
+  and by the retained scheduler goroutine both clusters share (`reparked`), so a blocking gate there stalls both clusters' retries.
+- After a refusal, the next check of a held payload is due within `PollInterval` of that refusal.
+  On the memory backend the check is subject to the scheduler's progress through the heap,
+  and execution also depends on a free retry-pool slot.
+- Every gate wait selects on `stopCh`, and the retained scheduler checks it on every pass, so `Worker.Stop` cannot hang on a closed gate.
 - The degraded condition is never the only thing holding a cluster back where no recovery probe runs for the write strategy.
 - A latched cluster is never held back by the degraded condition.
 
@@ -73,7 +86,7 @@ so a `ForceDegrade` in progress can be seen as degraded-and-unlatched for one `P
 - `replay/worker.go` → `WithClusterGate`, `(*WorkerConfig).allows`
 - `replay/memory_worker.go` → `(*memoryBackend).ownCluster`, `(*memoryBackend).dequeueLoop`, `(*memoryBackend).requeueGated`, `(*memoryBackend).waitUngated`
 - `replay/memory.go` → `(*MemoryReplayer).tryDequeueWithPriority`, `(*MemoryReplayer).requeue`
-- `replay/memory_retained.go` → `(*memoryBackend).park`, `(*memoryBackend).attemptRetained`
+- `replay/memory_retained.go` → `(*memoryBackend).park`, `(*memoryBackend).attemptRetained`, `(*memoryBackend).runRetained`, `(*memoryBackend).reparked`
 - `replay/nats_worker.go` → `(*natsBackend).holdWhileGated`, `(*natsBackend).nakTail`
 - `wiring.go` → `(*CQLClient).replayAllowed`, `newDegradedWriteReporter`, `(*degradedWriteReporter).holdsReplay`
 - `cql_client.go` → `degradedWriteReporter`

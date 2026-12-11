@@ -324,10 +324,17 @@ func WithEvictionWatch() WorkerOption {
 // a fetched NATS batch. A gated payload is parked, not counted: the memory
 // worker holds it without consuming an attempt or its retry window, and
 // the NATS worker keeps the fetched batch in progress without NAKing, so a
-// bounded consumer's delivery budget is never spent while gated. The
-// memory dequeue and the NATS fetch also skip a gated cluster, so queued
-// work stays queued or server-side. Reopening is observed within
-// PollInterval.
+// bounded consumer's delivery budget is never spent while gated.
+// The memory dequeue and the NATS fetch also skip a gated cluster,
+// so queued work stays queued or server-side.
+//
+// After a refusal, the next check of a held payload becomes due within PollInterval.
+// That is a due time, not a time by which replay has resumed.
+// On the memory worker the check is subject to the retained scheduler's progress,
+// so a large retained backlog can delay it,
+// and a permitted payload then needs a slot in the retry pool both clusters share.
+// While a cluster's gate is closed, the memory worker asks it about that cluster's parked payloads
+// once per PollInterval, not once per payload.
 //
 // Repeated WithClusterGate options compose by logical AND: every gate must
 // permit a cluster before replay runs, whichever order the options came in.
@@ -336,8 +343,10 @@ func WithEvictionWatch() WorkerOption {
 //
 // The predicate must be cheap, non-blocking, and safe for concurrent use.
 // A gate that panics counts as closed.
-// It is called on the worker's goroutines, so it must not call
-// [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
+// It is called on the worker's goroutines,
+// including the memory worker's retained scheduler, which both clusters share:
+// a gate that blocks there stalls both clusters' retries.
+// It must not call [Worker.Stop] or the owning client's Close (see [Worker.Stop]).
 //
 // Parameters:
 //   - gate: Returns true when replay to the cluster may execute; nil is

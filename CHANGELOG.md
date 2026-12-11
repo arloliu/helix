@@ -74,6 +74,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and closed both sessions under the attempt.
 - **A `replay.Worker.Stop` that races `Start` no longer returns before the worker's goroutines have finished.**
   It could return while `Start` was still launching them, and they then ran their shutdown after `Stop` had returned.
+- **The memory worker no longer re-dispatches every gated retry on each poll.**
+  Under `RetryWhileRetained`, every payload parked behind a closed gate took a retry-pool slot, a goroutine and a gate call each `PollInterval`,
+  so the cost grew with the backlog an outage left behind,
+  and a panicking gate logged one Error line per payload per poll.
+  The retained scheduler now keeps parked payloads on its own goroutine
+  and asks the gate once per cluster per `PollInterval` while it stays closed.
+  The gate is therefore also called on that scheduler goroutine, which both clusters share,
+  so a gate that blocks stalls both clusters' retries.
+  When the gate reopens, each released payload is checked twice, once by the scheduler and once before its attempt.
 
 ## [1.12.0] — 2026-11-14
 
