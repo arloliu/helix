@@ -3,6 +3,8 @@ package replay
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -544,18 +546,44 @@ func TestNATSWorker_ConstructionInstallsTheCorruptObserver(t *testing.T) {
 
 var errAckFailed = errors.New("ack failed")
 
+// recordingWorkerLogger counts the Error lines a worker logs and keeps every line it is given.
 type recordingWorkerLogger struct {
 	errorCount atomic.Int32
+
+	mu    sync.Mutex
+	lines []string // "<level> <message> <keys and values>", in the order logged
 }
 
-func (l *recordingWorkerLogger) Debug(_ string, _ ...any) {}
+func (l *recordingWorkerLogger) record(level, msg string, kv []any) {
+	l.mu.Lock()
+	l.lines = append(l.lines, level+" "+msg+" "+fmt.Sprint(kv...))
+	l.mu.Unlock()
+}
 
-func (l *recordingWorkerLogger) Info(_ string, _ ...any) {}
+// matching returns the lines logged at level whose text contains substr.
+func (l *recordingWorkerLogger) matching(level, substr string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
-func (l *recordingWorkerLogger) Warn(_ string, _ ...any) {}
+	var out []string
+	for _, line := range l.lines {
+		if strings.HasPrefix(line, level+" ") && strings.Contains(line, substr) {
+			out = append(out, line)
+		}
+	}
 
-func (l *recordingWorkerLogger) Error(_ string, _ ...any) {
+	return out
+}
+
+func (l *recordingWorkerLogger) Debug(msg string, kv ...any) { l.record("debug", msg, kv) }
+
+func (l *recordingWorkerLogger) Info(msg string, kv ...any) { l.record("info", msg, kv) }
+
+func (l *recordingWorkerLogger) Warn(msg string, kv ...any) { l.record("warn", msg, kv) }
+
+func (l *recordingWorkerLogger) Error(msg string, kv ...any) {
 	l.errorCount.Add(1)
+	l.record("error", msg, kv)
 }
 
-func (l *recordingWorkerLogger) Fatal(_ string, _ ...any) {}
+func (l *recordingWorkerLogger) Fatal(msg string, kv ...any) { l.record("fatal", msg, kv) }

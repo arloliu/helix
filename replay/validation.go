@@ -168,6 +168,18 @@ func validateNATSRetryBudget(policy ReplayRetryPolicy, replayer *NATSReplayer) e
 	return optionErrPositiveInt(natsReplayerComponent, "WithMaxDeliver")
 }
 
+// validateNATSBatchSize reports the option error for a worker batch size the replayer would cap:
+// one above its pull request limit, which the server would refuse on every fetch.
+// It reads only the replayer's local configuration, as [validateNATSRetryBudget] does.
+func validateNATSBatchSize(batchSize int, replayer *NATSReplayer) error {
+	if replayer == nil || replayer.cappedBatch(batchSize) == batchSize {
+		return nil
+	}
+
+	return newOptionError(natsWorkerComponent, "WithBatchSize",
+		fmt.Sprintf("must be <= %d, the replayer's WithMaxRequestBatch", replayer.config.MaxRequestBatch))
+}
+
 func isValidDiscardPolicy(policy jetstream.DiscardPolicy) bool {
 	return policy == jetstream.DiscardOld || policy == jetstream.DiscardNew
 }
