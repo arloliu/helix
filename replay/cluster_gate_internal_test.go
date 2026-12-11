@@ -2,6 +2,7 @@ package replay
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -259,26 +260,50 @@ func TestNATSBackend_StopWhileGatedNaksTailOnce(t *testing.T) {
 	require.Equal(t, int32(3), naks.Load(), "each unprocessed message is NAK'd exactly once")
 }
 
-// depthGauge records every queue depth the worker reports.
+// depthGauge hands every queue depth the worker reports to the test.
+// reported is buffered so that the reporting goroutine never waits for the test;
+// once start has returned, whatever is still in it is a report the test did not expect.
 type depthGauge struct {
 	metrics.NopMetrics
-	mu     sync.Mutex
-	depths []int
+	reported chan int
+}
+
+func newDepthGauge() *depthGauge {
+	return &depthGauge{reported: make(chan int, 16)}
 }
 
 func (g *depthGauge) SetReplayQueueDepth(_ types.ClusterID, depth int) {
-	g.mu.Lock()
-	g.depths = append(g.depths, depth)
-	g.mu.Unlock()
+	g.reported <- depth
 }
 
-// backlogStream answers every Info with the same per-subject backlog.
+// next returns the next depth the worker reports, failing the test if none arrives within eventTimeout.
+func (g *depthGauge) next(t *testing.T, what string) int {
+	t.Helper()
+
+	select {
+	case depth := <-g.reported:
+		return depth
+	case <-time.After(eventTimeout):
+		t.Fatalf("timed out waiting for %s", what)
+
+		return 0
+	}
+}
+
+// backlogStream answers Info with the same per-subject backlog for cluster A, after failing the first failures calls.
 type backlogStream struct {
 	jetstream.Stream
-	msgs uint64
+	msgs     uint64
+	failures int // read and written only inside Info, which the replayer serialises
 }
 
 func (s *backlogStream) Info(context.Context, ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
+	if s.failures > 0 {
+		s.failures--
+
+		return nil, errors.New("stream info unavailable")
+	}
+
 	return &jetstream.StreamInfo{
 		State: jetstream.StreamState{Subjects: map[string]uint64{"helix.replay.high.A": s.msgs}},
 	}, nil
@@ -289,35 +314,14 @@ func (s *backlogStream) Info(context.Context, ...jetstream.StreamInfoOpt) (*jets
 // depth gauge, so an operator watching the quarantined cluster sees its
 // backlog rather than a frozen value.
 func TestNATSBackend_ReportsDepthWhileGated(t *testing.T) {
-	gauge := &depthGauge{}
-	cfg := newTestNATSBackendConfig()
-	cfg.Metrics = gauge
-	WithClusterGate(func(types.ClusterID) bool { return false })(&cfg)
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	parked := make(chan struct{})
-	b := &natsBackend{
-		replayer: &NATSReplayer{stream: &backlogStream{msgs: 3}},
-		config:   &cfg,
-		stopCh:   stop,
-		wg:       &wg,
-		backoffWait: func(time.Duration) <-chan time.Time {
-			parked <- struct{}{}
+	gauge := newDepthGauge()
+	b := gatedDepthReader(&backlogStream{msgs: 3})
+	b.config.Metrics = gauge
+	stop, returned := runStart(t, b)
 
-			return nil // never fires; the test stops the worker
-		},
-	}
-	wg.Add(1)
-	go b.start(types.ClusterA)
-	select {
-	case <-parked:
-	case <-time.After(time.Second):
-		t.Fatal("the gated worker never reached its poll wait")
-	}
-	close(stop)
-	wg.Wait()
+	require.Equal(t, 3, gauge.next(t, "the gated cluster's depth"))
 
-	gauge.mu.Lock()
-	defer gauge.mu.Unlock()
-	require.Equal(t, []int{3}, gauge.depths, "the gated cluster's backlog is reported as its depth")
+	stop()
+	awaitClosed(t, returned, "start must return once the worker is stopped")
+	require.Empty(t, gauge.reported, "the gated cluster's backlog is reported as its depth, once")
 }

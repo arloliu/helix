@@ -11,10 +11,17 @@ import (
 	"github.com/arloliu/helix/types"
 )
 
-// depthRefreshInterval bounds how often a NATS worker goroutine asks the
-// server for stream state: the queue depth gauge per cluster and, under
-// WithEvictionWatch, the eviction watch.
+// depthRefreshInterval is how often a NATS worker asks the server for stream state:
+// one queue depth read per cluster, on that cluster's housekeeping loop,
+// and, under WithEvictionWatch, the eviction watch.
 const depthRefreshInterval = time.Second
+
+// natsLoop names a background loop that natsBackend.start runs beside its fetch loop.
+// The tick seam uses it to tell the loops of one cluster apart.
+type natsLoop int
+
+// natsHousekeepingLoop is the loop that keeps a cluster's gauges current while the fetch loop is busy.
+const natsHousekeepingLoop natsLoop = iota
 
 // maxRedeliverySteps caps the length of the server-side redelivery schedule
 // handed to a consumer under RetryWhileRetained.
@@ -48,6 +55,12 @@ type natsBackend struct {
 	// code always leaves this nil, in which case start() falls back to
 	// time.After — zero behavior change outside of tests.
 	backoffWait func(d time.Duration) <-chan time.Time
+
+	// loopTicks is a test seam for the ticks of the background loops start runs.
+	// When set, a loop calls it in place of time.NewTicker, with its own name, its cluster and the interval it wants,
+	// waits on the channel it gets back between passes, and calls the returned function as it returns.
+	// Production code leaves it nil.
+	loopTicks func(loop natsLoop, cluster types.ClusterID, interval time.Duration) (<-chan time.Time, func())
 }
 
 // Compile-time assertion that natsBackend implements workerBackend.
@@ -80,7 +93,15 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 	// a server or a cluster that stops answering cannot hold Worker.Stop
 	// for their timeouts.
 	base, cancelBase := stopContext(b.stopCh)
-	defer cancelBase()
+
+	// The housekeeping goroutine is cancelled first and joined second,
+	// so nothing this function launched is still running when it returns.
+	var housekeeping sync.WaitGroup
+	housekeeping.Go(func() { b.housekeep(base, cluster) })
+	defer func() {
+		cancelBase()
+		housekeeping.Wait()
+	}()
 
 	highProcessed := 0
 	ratio := b.config.HighPriorityRatio
@@ -88,28 +109,15 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 		ratio = 1 // 1:1 equal priority
 	}
 
-	var nextDepthAt time.Time
 	retained := b.config.RetryPolicy == RetryWhileRetained
 
 	for {
-		select {
-		case <-b.stopCh:
+		if b.stopping() {
 			return
-		default:
-		}
-
-		// The depth gauge is read from the stream, not the consumers, so
-		// it is kept current while the cluster is gated too: the backlog
-		// it holds is what an operator watches while the gate is closed.
-		ctx, cancel := context.WithTimeout(base, 5*time.Second)
-		if now := time.Now(); !now.Before(nextDepthAt) {
-			b.reportDepth(ctx, cluster)
-			nextDepthAt = now.Add(depthRefreshInterval)
 		}
 
 		if !b.config.allows(cluster) {
 			// Leave the cluster's messages server-side while it is gated.
-			cancel()
 			b.config.observeIdle(cluster)
 			select {
 			case <-b.stopCh:
@@ -119,6 +127,7 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 			}
 		}
 
+		ctx, cancel := context.WithTimeout(base, 5*time.Second)
 		result := b.dequeueWithPriority(ctx, cluster, highProcessed, ratio)
 		cancel()
 
@@ -135,7 +144,7 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 		}
 
 		if result.err != nil {
-			if base.Err() != nil {
+			if b.stopping() {
 				return // Stop cut the fetch short; that is not a failure.
 			}
 			b.config.Logger.Error("failed to dequeue replay messages",
@@ -162,6 +171,63 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 			}
 		}
 	}
+}
+
+// stopping reports whether Stop has been called.
+// It reads the stop channel itself: the stop context is cancelled by another goroutine,
+// which may not have run yet when a fetch that Stop cut short returns.
+func (b *natsBackend) stopping() bool {
+	select {
+	case <-b.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// housekeep keeps one cluster's gauges current until ctx ends,
+// with one pass when it starts and one on every tick of depthRefreshInterval.
+// It runs on its own goroutine because the fetch loop cannot keep a schedule:
+// a held batch, a closed gate or one slow attempt keeps that loop away for an unbounded time.
+// A pass slower than the interval delays the next one, and the ticks in between are dropped.
+func (b *natsBackend) housekeep(ctx context.Context, cluster types.ClusterID) {
+	ticks, stopTicks := b.ticker(natsHousekeepingLoop, cluster, depthRefreshInterval)
+	defer stopTicks()
+
+	for {
+		// A tick can be waiting when Stop arrives, and no pass starts after Stop.
+		if b.stopping() || ctx.Err() != nil {
+			return
+		}
+		b.housekeepingPass(ctx, cluster)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+		}
+	}
+}
+
+// housekeepingPass runs the steps of one housekeeping pass, each under its own deadline.
+func (b *natsBackend) housekeepingPass(ctx context.Context, cluster types.ClusterID) {
+	// The depth gauge is read from the stream, not the consumers,
+	// so it is kept current while the cluster is gated too:
+	// the backlog it holds is what an operator watches while the gate is closed.
+	depthCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	b.reportDepth(depthCtx, cluster)
+	cancel()
+}
+
+// ticker returns the channel a background loop waits on between passes and the function that releases it:
+// a time.Ticker, or what the test seam installed in loopTicks hands out.
+func (b *natsBackend) ticker(loop natsLoop, cluster types.ClusterID, interval time.Duration) (<-chan time.Time, func()) {
+	if b.loopTicks != nil {
+		return b.loopTicks(loop, cluster, interval)
+	}
+	ticker := time.NewTicker(interval)
+
+	return ticker.C, ticker.Stop
 }
 
 // dequeueWithPriority fetches messages based on priority settings.
@@ -510,8 +576,8 @@ func (b *natsBackend) recordDrop(msg ReplayMessage, err error, reason string) {
 	)
 }
 
-// reportDepth publishes the outstanding message count for a cluster as the
-// queue depth gauge.
+// reportDepth publishes the outstanding message count for a cluster as the queue depth gauge.
+// A read that fails, or that Stop cancels, publishes nothing.
 func (b *natsBackend) reportDepth(ctx context.Context, cluster types.ClusterID) {
 	depth, err := b.replayer.PendingByCluster(ctx, cluster)
 	if err != nil {

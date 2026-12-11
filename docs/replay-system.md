@@ -1038,10 +1038,13 @@ client.Query("INSERT INTO users (id, name) VALUES (?, ?)", id, name).
 
 ### 5. Monitor Replay Queue Depth
 
-Both workers publish `{prefix}_replay_queue_depth{cluster}`: the memory
-worker reports the slots held per cluster after every dequeue, the NATS
-worker reports undelivered plus unacknowledged messages per cluster once a
-second.
+Both workers publish `{prefix}_replay_queue_depth{cluster}`:
+the memory worker reports the slots held per cluster after every dequeue,
+and the NATS worker reads undelivered plus unacknowledged messages per cluster from the stream once a second.
+The NATS worker's read runs on its own schedule, apart from fetching and replaying,
+so a closed gate, a fetched batch that is held and a slow attempt do not hold it up.
+Once a second is the schedule of the reads, not a promise about the gauge:
+the gauge changes only when a read succeeds, and a read that takes longer than a second delays the next one.
 Collectors implementing `types.ReplayBacklogMetrics` also receive
 `{prefix}_replay_oldest_age_seconds{cluster}`, the age of the payload most
 recently taken for execution measured from its write timestamp, and the

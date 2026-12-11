@@ -62,6 +62,10 @@
 * **Creation**: [NATS worker loop](/replay/nats-worker-loop.md) records where the size of a pull request is decided:
   `fetchReplayMessages` caps it at the replayer's local `MaxRequestBatch`,
   and each worker constructor treats a batch size above that limit in its own way.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) adds the housekeeping loop, which reads the depth off the fetch loop,
+  its join inside `start`, the tick seam, and why the loop reads the stop channel and not the stop context.
+* **Update**: [Cluster gate](/replay/cluster-gate.md) refreshes the `replay/nats_worker.go` digest only;
+  the hold loop it describes is unchanged, and the depth read that moved was not part of the entry.
 * **Update**: [Replay argument encoding](/replay/argument-encoding.md), [Cluster gate](/replay/cluster-gate.md) and [Client lifecycle order](/root/client-lifecycle-order.md) refresh digests only;
   the edits to the files they cite add the pull request cap, its construction check and doc comments,
   which those entries do not describe.

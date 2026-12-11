@@ -106,6 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The cap reads the replayer's configuration and not the consumer,
   so a consumer whose limit another process lowered still refuses a larger request:
   every process that shares a stream must set the same `WithMaxRequestBatch`.
+- **The NATS worker's replay queue depth gauge keeps updating while a fetched batch is held or slow.**
+  The depth was read by the goroutine that fetches and replays,
+  so the gauge froze for as long as a fetched batch waited behind a closed gate, or one attempt took.
+  Each cluster's depth is now read once a second on a goroutine of its own.
+  The gauge still changes only when a read succeeds.
 
 ## [1.12.0] — 2026-11-14
 
