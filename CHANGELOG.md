@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ErrNotFoundUnconfirmed`**, the not-found a single-row read returns when only one cluster answered
+  and Helix got no answer from the other one it meant to read.
+  `Scan`, `MapScan` and `ScanVerified` return it when the selected cluster failed and the cluster failed over to has no row,
+  and when the selected cluster has no row and the second read of a FallbackRead or a ScanVerified failed
+  or was vetoed by an open circuit breaker.
+  It wraps `ErrNotFound`, so `IsNotFound` and `errors.Is(err, ErrNotFound)` still report true;
+  a caller that must not take an unread row for a missing one checks `errors.Is(err, ErrNotFoundUnconfirmed)` first.
+  A draining alternative, one an `AllowedClusters` override excludes,
+  and a read without FallbackRead still return a plain `ErrNotFound`.
+  See the [FallbackRead Guide](docs/fallback-read.md#availability-semantics).
+
+### Changed
+
+- **Those reads no longer return the bare `ErrNotFound` value.**
+  Code that compares with `==` instead of `errors.Is` or `IsNotFound` stops matching in the cases above.
+
 ## [1.12.0] — 2026-11-14
 
 ### Added

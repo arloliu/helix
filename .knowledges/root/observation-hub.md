@@ -9,7 +9,7 @@ sources:
   - {resource: health.go, digest: sha256:7ad4310eb455affe, revision: 6d03193}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 6d03193}
   - {resource: wiring.go, digest: sha256:56554ceeda09d27e, revision: 6d03193}
-  - {resource: read_path.go, digest: sha256:9e286654fa42d1af, revision: d5ce724}
+  - {resource: read_path.go, digest: sha256:0107d2d942222297, revision: 8ce9252}
   - {resource: write_path.go, digest: sha256:7be28d0c3c60adc1, revision: 6d03193}
   - {resource: query.go, digest: sha256:c1b63694c2c76804, revision: d5ce724}
   - {resource: batch.go, digest: sha256:a9366edcea826149, revision: 6d03193}

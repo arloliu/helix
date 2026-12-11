@@ -56,6 +56,13 @@ const (
 // ErrNotFound is [types.ErrNotFound], re-exported for convenience.
 var ErrNotFound = types.ErrNotFound
 
+// ErrNotFoundUnconfirmed is the not-found a read returns when only one
+// cluster answered and Helix got no answer from the other one it meant to read.
+// It wraps [ErrNotFound].
+//
+// See [types.ErrNotFoundUnconfirmed].
+var ErrNotFoundUnconfirmed = types.ErrNotFoundUnconfirmed
+
 // ErrRowLimitExceeded is the sentinel returned by bounded multi-row reads
 // (SliceMap / SliceScan with MaxRows or Config.DefaultMaxRows) when the
 // underlying iterator yields more rows than the configured cap.

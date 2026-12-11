@@ -62,6 +62,8 @@ func TestScanVerified_Outcomes(t *testing.T) {
 		wantSeen     []string
 		wantReadsB   int32
 		wantDiverged int64
+		// wantUnconfirmed is set where the not-found rests on one cluster's answer.
+		wantUnconfirmed bool
 	}{
 		{name: "selected accepted", a: verifyLeg{val: "new"}, b: verifyLeg{val: "other"}, wantGot: "new", wantSeen: []string{"new"}},
 		{
@@ -89,7 +91,10 @@ func TestScanVerified_Outcomes(t *testing.T) {
 			wantErr: types.ErrReadRejected, wantSeen: []string{"old"}, wantReadsB: 1,
 		},
 		{name: "both not found", a: notFound, b: notFound, wantErr: types.ErrNotFound, wantReadsB: 1},
-		{name: "selected not found, alternative down", a: notFound, b: down, wantErr: types.ErrNotFound, wantReadsB: 1},
+		{
+			name: "selected not found, alternative down", a: notFound, b: down,
+			wantErr: types.ErrNotFound, wantUnconfirmed: true, wantReadsB: 1,
+		},
 		{
 			name: "selected down, failover accepted", a: down, b: verifyLeg{val: "new"},
 			wantGot: "new", wantSeen: []string{"new"}, wantReadsB: 1,
@@ -98,7 +103,10 @@ func TestScanVerified_Outcomes(t *testing.T) {
 			name: "selected down, failover rejected", a: down, b: verifyLeg{val: "old"},
 			wantErr: types.ErrReadRejected, wantSeen: []string{"old"}, wantReadsB: 1,
 		},
-		{name: "selected down, failover not found", a: down, b: notFound, wantErr: types.ErrNotFound, wantReadsB: 1},
+		{
+			name: "selected down, failover not found", a: down, b: notFound,
+			wantErr: types.ErrNotFound, wantUnconfirmed: true, wantReadsB: 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -115,6 +123,7 @@ func TestScanVerified_Outcomes(t *testing.T) {
 			} else {
 				require.ErrorIs(t, scanErr, tt.wantErr)
 			}
+			assert.Equal(t, tt.wantUnconfirmed, errors.Is(scanErr, types.ErrNotFoundUnconfirmed), "unconfirmed not-found")
 			assert.Equal(t, tt.wantGot, got, "row the callback kept")
 			assert.Equal(t, tt.wantSeen, seen, "rows the callback was shown")
 			assert.Equal(t, int32(1), sessionA.iterCtxCalls.Load(), "the selected cluster is read exactly once")

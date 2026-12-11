@@ -91,7 +91,7 @@ because the cluster did answer.
 It never *causes* a failover and never reaches `FailoverPolicy` or `ReadStrategy`:
 no `RecordFailure`, no `OnFailure`, no `ShouldFailover` call.
 Under FallbackRead, a rejection on the alternative folds the same way an unreachable alternative does:
-the primary's `types.ErrNotFound` still wins unless the caller opted into strict fallback (`propagateAltErr`).
+the primary's not-found still wins, returned as `types.ErrNotFoundUnconfirmed`, unless the caller opted into strict fallback (`propagateAltErr`).
 Under normal failover, a rejection can still appear as a leg *inside* the result:
 when the primary fails with a real cluster error and the alternative then rejects the statement,
 the caller still gets a `DualClusterError` (or, for an iterator, the rejection surfaces at `Close`)

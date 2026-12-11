@@ -183,9 +183,9 @@ Helix is an AP system. FallbackRead favors availability over strict consistency:
 | Both have data | success | not tried | return data | OnSuccess(primary) |
 | Primary missing, alt has data | not-found | success | return data + divergence metric | OnSuccess(alt), IncReadDivergence(primary) |
 | Both missing | not-found | not-found | ErrNotFound | none |
-| Primary missing, alt down | not-found | error | **ErrNotFound** | IncReadError(alt), RecordFailure(alt) |
-| Primary missing, alt rejects the statement | not-found | error (rejected) | **ErrNotFound** | IncReadError(alt) only — no RecordFailure |
-| Primary down, alt missing | error | not-found | **ErrNotFound** | IncReadError(primary), RecordFailure(primary) |
+| Primary missing, alt down | not-found | error | **ErrNotFoundUnconfirmed** | IncReadError(alt), RecordFailure(alt) |
+| Primary missing, alt rejects the statement | not-found | error (rejected) | **ErrNotFoundUnconfirmed** | IncReadError(alt) only — no RecordFailure |
+| Primary down, alt missing | error | not-found | **ErrNotFoundUnconfirmed** | IncReadError(primary), RecordFailure(primary) |
 | Caller's context ended | any | context error | the context error | none |
 | Primary down, alt has data | error | success | return data via normal failover | IncReadError(primary), RecordFailure(primary), OnSuccess(alt) |
 | Both have real failures | error | error | DualClusterError | failure recorded on both |
@@ -194,6 +194,16 @@ The bold rows are the AP availability guarantee:
 **a healthy cluster's "not found" is always returned to the caller**, even when the other cluster is unreachable or rejects the statement.
 The alternative — returning a cluster error — would make every read for genuinely nonexistent rows fail during single-cluster outages.
 FallbackRead must not decrease availability compared to not using it.
+
+In the bold rows the error is `helix.ErrNotFoundUnconfirmed`.
+It wraps `ErrNotFound`, so `helix.IsNotFound(err)` is still true,
+and it tells the caller that only one cluster answered: the row may exist on the other.
+The same error is returned when the alternative is not asked because an open circuit breaker vetoes it (`WithRouteVeto(true)`).
+
+It is not returned when Helix did not mean to ask the other cluster:
+a read without FallbackRead, a draining alternative, or one an `AllowedClusters` override excludes.
+Those return a plain `ErrNotFound`.
+Slice methods return an empty result with a nil error, so they cannot carry it.
 
 > Health recording is unaffected by the return value:
 > `IncReadError` still fires on the cluster that actually failed,
@@ -227,6 +237,16 @@ if helix.IsNotFound(err) {
 if err != nil {
     // Both clusters had real failures — DualClusterError
     return nil, fmt.Errorf("read failed: %w", err)
+}
+```
+
+A caller for which a missing row and a row it could not read are different outcomes
+checks for the unconfirmed case first:
+
+```go
+if errors.Is(err, helix.ErrNotFoundUnconfirmed) {
+    // Only one cluster answered; the row may exist on the other. Retry later.
+    return nil, ErrTryAgain
 }
 ```
 
@@ -298,12 +318,16 @@ A callback that rejects rows which are correct on both clusters doubles every su
 | row rejected | not found, error, or not read† | `ErrReadRejected` |
 | not found | row accepted | `nil` + divergence metric |
 | not found | row rejected | `ErrReadRejected` |
-| not found | not found, error, or not read† | `ErrNotFound` |
+| not found | not found | `ErrNotFound` |
+| not found | error, or vetoed by an open circuit breaker | `ErrNotFoundUnconfirmed` |
+| not found | not read: draining or excluded† | `ErrNotFound` |
 | error | row accepted (failover) | `nil` |
 | error | row rejected (failover) | `ErrReadRejected` |
+| error | not found (failover) | `ErrNotFoundUnconfirmed` |
 
 † The other cluster is not read while it is draining (unless `WithFallbackReadOnDrainingCluster(true)`),
 vetoed by an open circuit breaker under `WithRouteVeto(true)`, or excluded by an `AllowedClusters` override.
+Only the vetoed case makes a not-found unconfirmed: draining and exclusion are an operator's instruction, not a fault.
 
 **Key behaviors:**
 
@@ -336,7 +360,7 @@ vetoed by an open circuit breaker under `WithRouteVeto(true)`, or excluded by an
 
 4. **Do not use FallbackRead with `Iter`.** Iterators return a streaming cursor where "no rows" is an empty iteration with nil error — there is no not-found signal to trigger a fallback. For bounded multi-row queries where completeness matters, use `SliceMap` or `SliceScan` instead — they collect all rows (up to MaxRows) into memory and participate in FallbackRead.
 
-5. **Understand the partial-outage trade-off.** When one cluster is down and the other says not-found, FallbackRead returns `ErrNotFound` to preserve availability. In the common case the row genuinely doesn't exist. In the rare case where the row exists only on the unreachable cluster, this is a false negative. If this is unacceptable for your use case, implement application-level retry with backoff — the down cluster may recover between attempts.
+5. **Understand the partial-outage trade-off.** When one cluster is down and the other says not-found, FallbackRead returns `ErrNotFound` to preserve availability. In the common case the row genuinely doesn't exist. In the rare case where the row exists only on the unreachable cluster, this is a false negative. If this is unacceptable for your use case, check `errors.Is(err, helix.ErrNotFoundUnconfirmed)` and retry with backoff — the down cluster may recover between attempts.
 
 6. **Use context-level activation for request-scoped critical reads.** When a single request handler needs FallbackRead for some queries but not others, `helix.WithFallbackRead(ctx)` is more readable than per-query chaining.
 

@@ -244,6 +244,7 @@ func TestSentinelErrors(t *testing.T) {
 		{"ErrWriteAsync", ErrWriteAsync, "write sent asynchronously"},
 		{"ErrWriteDropped", ErrWriteDropped, "write dropped"},
 		{"ErrNotFound", ErrNotFound, "not found"},
+		{"ErrNotFoundUnconfirmed", ErrNotFoundUnconfirmed, "unconfirmed"},
 		{"ErrReadRejected", ErrReadRejected, "read rejected"},
 		{"ErrClusterDegraded", ErrClusterDegraded, "cluster is degraded"},
 		{"ErrClusterDraining", ErrClusterDraining, "cluster is draining"},
@@ -318,6 +319,15 @@ func TestNoSynchronousAckError(t *testing.T) {
 	assert.ErrorIs(t, withReplay, ErrNoReplayer)
 	assert.Contains(t, withReplay.Error(), "B: <nil>")
 	assert.Contains(t, withReplay.Error(), "replay: "+ErrNoReplayer.Error())
+}
+
+// A caller that only asks "is it not-found" sees no difference,
+// and a plain not-found is never mistaken for an unconfirmed one.
+func TestErrNotFoundUnconfirmed_IsNotFound(t *testing.T) {
+	assert.True(t, IsNotFound(ErrNotFoundUnconfirmed))
+	assert.True(t, IsNotFound(fmt.Errorf("repo: %w", ErrNotFoundUnconfirmed)))
+	assert.False(t, errors.Is(ErrNotFound, ErrNotFoundUnconfirmed))
+	assert.False(t, errors.Is(ErrReadRejected, ErrNotFoundUnconfirmed))
 }
 
 // A caller that maps not-found to its own error must not swallow a rejection.
