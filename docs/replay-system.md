@@ -885,6 +885,12 @@ The Replay System relies on client-generated timestamps for idempotency, but cou
 - Implement application-level deduplication using unique operation IDs
 - Use a separate reconciliation strategy that compares counter values between clusters
 
+The same caution applies to values the server computes.
+`now()`, `uuid()` and `toTimestamp(now())` are evaluated by each cluster on its own,
+and again when the statement is replayed,
+so the two clusters store different values that last-write-wins never reconciles.
+Generate such values in the client and pass them as arguments.
+
 ### 2. Know Which Argument Types Replay Carries
 
 Both replayers accept the same argument types at enqueue and reject

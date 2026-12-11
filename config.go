@@ -83,6 +83,10 @@ func systemLocalProbe(ctx context.Context, session cql.Session) error {
 type TimestampProvider func() int64
 
 // DefaultTimestampProvider returns the current time in microseconds.
+//
+// It reads the wall clock, which is not monotonic:
+// after the clock steps backwards a later write carries a smaller timestamp
+// and loses to an earlier one on both clusters.
 func DefaultTimestampProvider() int64 {
 	return time.Now().UnixMicro()
 }
@@ -1276,6 +1280,10 @@ func WithAllowedClusters(fn AllowedClustersFunc) Option {
 // threshold pending payloads for it, and lets normal routing resume once
 // the backlog has drained. When both clusters are over the threshold, or
 // neither is, it returns nil and the read strategy routes as usual.
+//
+// depth counts enqueued payloads only.
+// A leg AdaptiveDualWrite is still running in the background is not counted:
+// it is enqueued only once it fails.
 //
 // depth runs on every read, so it must be cheap and non-blocking.
 // [replay.MemoryReplayer.PendingByCluster] can be passed directly.
