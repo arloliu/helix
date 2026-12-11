@@ -357,16 +357,33 @@ natsReplayer, err := replay.NewNATSReplayer(js) // js is jetstream.JetStream
 if err != nil {
     log.Fatal(err)
 }
+// The client installs no gate on a worker it is given, and the worker exists before the client,
+// so the worker reads the client's gate through a pointer stored once the client is built.
+var bound atomic.Pointer[helix.CQLClient]
+worker := replay.NewNATSWorker(natsReplayer, executorFunc,
+    replay.WithClusterGate(func(c types.ClusterID) bool {
+        client := bound.Load()
+        return client != nil && client.ReplayAllowed(c)
+    }),
+)
 client, err := helix.NewCQLClient(
     v2.NewSession(sessionA),
     v2.NewSession(sessionB),
     helix.WithReplayer(natsReplayer),
-    helix.WithReplayWorker(replay.NewNATSWorker(natsReplayer, executorFunc)),
+    helix.WithReplayWorker(worker),
     helix.WithReadStrategy(policy.NewStickyRead()),
     helix.WithWriteStrategy(policy.NewAdaptiveDualWrite()),
     helix.WithFailoverPolicy(policy.NewActiveFailover()),
 )
+if err != nil {
+    log.Fatal(err)
+}
+bound.Store(client) // replay is held until this line
 ```
+
+`client.ReplayAllowed` holds replay while a cluster is draining or degraded, or while `WithReplayGate` refuses it.
+Messages it holds stay in the stream, subject to `MaxAge` and the stream limits.
+See [Hold Replay Back per Cluster](docs/replay-system.md#9-hold-replay-back-per-cluster).
 
 ### Commonly Used Options
 

@@ -290,8 +290,21 @@ func demoNATSReplay() {
 		return nil
 	}
 
-	// For embedded worker pattern:
+	// For embedded worker pattern, create the Helix client with the replayer first:
+	// client, err := helix.NewCQLClient(sessionA, sessionB,
+	//     helix.WithReplayer(replayer),
+	//     helix.WithReadStrategy(policy.NewStickyRead()),
+	//     helix.WithWriteStrategy(policy.NewConcurrentDualWrite()),
+	// )
+	// if err != nil {
+	//     log.Fatalf("Failed to create client: %v", err)
+	// }
+	// defer client.Close()
+
+	// Then build the worker on the client's replay gate, so replay waits
+	// while the client sees a cluster as draining or degraded:
 	// worker := replay.NewNATSWorker(replayer, executeFunc,
+	//     replay.WithClusterGate(client.ReplayAllowed),
 	//     replay.WithBatchSize(100),
 	//     replay.WithPollInterval(500*time.Millisecond),
 	//     replay.WithOnSuccess(func(p types.ReplayPayload) {
@@ -301,18 +314,10 @@ func demoNATSReplay() {
 	//         log.Printf("Replay FAIL: cluster=%s err=%v", p.TargetCluster, err)
 	//     }),
 	// )
-
-	// Create Helix client with replayer and worker
-	// client, err := helix.NewCQLClient(sessionA, sessionB,
-	//     helix.WithReplayer(replayer),
-	//     helix.WithReplayWorker(worker), // Auto-starts worker
-	//     helix.WithReadStrategy(policy.NewStickyRead()),
-	//     helix.WithWriteStrategy(policy.NewConcurrentDualWrite()),
-	// )
-	// if err != nil {
-	//     log.Fatalf("Failed to create client: %v", err)
+	// if err := worker.Start(); err != nil {
+	//     log.Fatalf("Failed to start worker: %v", err)
 	// }
-	// defer client.Close() // Auto-stops worker
+	// defer worker.Stop() // runs before client.Close
 
 	// For dedicated replay service pattern:
 	// In application: only use WithReplayer (no worker)
@@ -365,11 +370,20 @@ func demoWithRealClusters() {
 	// OPTION 2: Manual setup (for custom ExecuteFunc or NATS worker)
 	// ============================================================
 	// replayer := replay.NewMemoryReplayer()
-	// worker := replay.NewMemoryWorker(replayer, client.DefaultExecuteFunc())
 	// client, err := helix.NewCQLClient(sessionA, sessionB,
 	//     helix.WithReplayer(replayer),
-	//     helix.WithReplayWorker(worker),
 	// )
+	// if err != nil {
+	//     log.Fatalf("Failed to create client: %v", err)
+	// }
+	// defer client.Close()
+	// worker := replay.NewMemoryWorker(replayer, client.DefaultExecuteFunc(),
+	//     replay.WithClusterGate(client.ReplayAllowed),
+	// )
+	// if err := worker.Start(); err != nil {
+	//     log.Fatalf("Failed to start worker: %v", err)
+	// }
+	// defer worker.Stop() // runs before client.Close
 
 	// Now use the client - partial failures are automatically replayed
 	ctx := context.Background()

@@ -493,7 +493,7 @@ func buildCQLClient(sessionA, sessionB cql.Session, opts ...Option) (*CQLClient,
 			[]replay.WorkerOption{replay.WithWorkerMetrics(config.Metrics)},
 			config.AutoMemoryWorkerOpts...,
 		)
-		workerOpts = append(workerOpts, replay.WithClusterGate(client.replayAllowed))
+		workerOpts = append(workerOpts, replay.WithClusterGate(client.ReplayAllowed))
 		worker, workerErr := replay.NewMemoryWorkerChecked(
 			memReplayer,
 			client.DefaultExecuteFunc(),
@@ -619,12 +619,76 @@ func (r *degradedWriteReporter) holdsReplay(cluster ClusterID) bool {
 	return r.probe.IsDegraded(cluster) && (r.latch == nil || !r.latch.IsLatched(cluster))
 }
 
-// replayAllowed is the cluster gate the client installs on the replay
-// worker it builds.
-// Replay to a cluster runs only while the cluster is not draining,
-// the write strategy does not report it degraded,
-// and the operator's [WithReplayGate] predicate, if any, permits it.
-func (c *CQLClient) replayAllowed(cluster ClusterID) bool {
+// ReplayAllowed reports whether replay to cluster may run now,
+// by the rule the client applies to the worker it builds for [WithAutoMemoryWorker].
+//
+// It answers false while the cluster is draining,
+// while the client holds it as degraded,
+// or while the [WithReplayGate] predicate refuses it.
+// The degraded term applies only where the client resolved a degraded hold:
+// two clusters, the recovery probe not disabled, and a write strategy that reports degradation.
+// It never applies to a cluster the operator has latched.
+//
+// Pass it to a worker the client does not build, with [replay.WithClusterGate].
+// A worker built after the client takes the method value directly.
+// A worker supplied through [WithReplayWorker] exists before the client,
+// so its gate reads the client through a pointer stored once [NewCQLClient] has returned,
+// and stays closed until then.
+// A custom [ReplayWorker] calls it before each attempt.
+//
+// What it does not cover:
+//   - Its drain term permits replay to a cluster
+//     until the client has applied the first [TopologyWatcher] update that concerns that cluster,
+//     which the bundled watchers deliver asynchronously.
+//     The gate as a whole answers true only when the degraded hold and the predicate permit it too.
+//   - It does not consult the failover policy or any circuit breaker.
+//   - It is not a shutdown barrier, and true is no promise that the sessions are open.
+//     After [CQLClient.Close] the drain state is frozen at its last value,
+//     so a cluster draining at Close stays refused,
+//     while the write strategy and the predicate can still change the answer.
+//   - It is local to the worker that asks.
+//     Another process on the same stream, a worker without it,
+//     and a manual Dequeue do not inherit it.
+//     A NATS worker that holds a cluster leaves its messages in the stream,
+//     where they keep ageing toward MaxAge and the stream limits.
+//
+// It reads two drain flags, the strategy's IsDegraded and IsLatched, and the predicate,
+// and never touches a session; it costs what those calls cost.
+// It is safe for concurrent use as far as the strategy and the predicate are.
+// A panic in the predicate reaches a direct caller;
+// inside a replay worker it is recovered and counts as closed.
+// Calling it on a nil client panics.
+//
+// Parameters:
+//   - cluster: [ClusterA] or [ClusterB]; any other value is answered with cluster B's drain state
+//
+// Returns:
+//   - bool: true when replay to cluster may run now
+//
+// Example:
+//
+//	// Built after the client:
+//	worker := replay.NewMemoryWorker(replayer, client.DefaultExecuteFunc(),
+//	    replay.WithClusterGate(client.ReplayAllowed),
+//	)
+//
+//	// Supplied through WithReplayWorker:
+//	var bound atomic.Pointer[helix.CQLClient]
+//	worker := replay.NewNATSWorker(replayer, executeFunc,
+//	    replay.WithClusterGate(func(c types.ClusterID) bool {
+//	        client := bound.Load()
+//	        return client != nil && client.ReplayAllowed(c)
+//	    }),
+//	)
+//	client, err := helix.NewCQLClient(sessionA, sessionB,
+//	    helix.WithReplayer(replayer),
+//	    helix.WithReplayWorker(worker),
+//	)
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	bound.Store(client) // replay is held until this line
+func (c *CQLClient) ReplayAllowed(cluster ClusterID) bool {
 	drainA, drainB := c.getDrainStates()
 	if c.clusterIsDraining(cluster, drainA, drainB) {
 		return false
@@ -664,12 +728,17 @@ func (c *CQLClient) replayAllowed(cluster ClusterID) bool {
 // A replay attempt runs outside the client's health accounting, so an expiry
 // here reaches the worker's classifier without recording a cluster failure.
 //
+// The executor does not consult the client's replay gate:
+// give the worker [CQLClient.ReplayAllowed] through [replay.WithClusterGate],
+// as the example does, so it holds replay to a draining or degraded cluster.
+//
 // Example:
 //
 //	client, _ := helix.NewCQLClient(sessionA, sessionB, helix.WithReplayer(replayer))
 //
 //	// Create worker with the default executor
 //	worker := replay.NewMemoryWorker(replayer, client.DefaultExecuteFunc(),
+//	    replay.WithClusterGate(client.ReplayAllowed),
 //	    replay.WithOnSuccess(func(p types.ReplayPayload) {
 //	        log.Printf("Replay succeeded for cluster %s", p.TargetCluster)
 //	    }),

@@ -6,12 +6,12 @@ tags: [replay, drain, worker, degraded]
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/worker.go, digest: sha256:7556fa6422a6d434, revision: 9416532}
+  - {resource: replay/worker.go, digest: sha256:39f01033c332350e, revision: 9416532}
   - {resource: replay/memory_worker.go, digest: sha256:7d991eff87fff77b, revision: 9416532}
   - {resource: replay/memory_retained.go, digest: sha256:1f89f1568b1bec61, revision: 9416532}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
   - {resource: replay/nats_worker.go, digest: sha256:e888ae3e8ddf16c8, revision: 6d03193}
-  - {resource: wiring.go, digest: sha256:56554ceeda09d27e, revision: 6d03193}
+  - {resource: wiring.go, digest: sha256:e1c21ce777574c9b, revision: 9416532}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 6d03193}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 6d03193}
   - {resource: policy/adaptive_write.go, digest: sha256:3d13eb9178c1e948, revision: 6d03193}
@@ -53,9 +53,14 @@ Nothing is NAK'd while held, and a stop NAKs each unprocessed message once throu
 Per-cluster loops do not make the gate redundant: they keep a hung cluster from holding its sibling's payloads, while the gate is what stops the worker spending attempts, log volume and (under `RetryBounded`) the attempt budget on a cluster already known to be bad.
 Two couplings survive both: the 100-slot retry pool is shared, so when both clusters fail a hung cluster's retries delay (retained) or drop (bounded, `retry_pool_saturated`) the other's; and queue capacity is shared, so a hung cluster's backlog can reach the limit and fail the healthy cluster's enqueues with `types.ErrReplayQueueFull`.
 
-The client composes drain, the write strategy's degraded state, and `WithReplayGate` in `replayAllowed`,
-and appends `WithClusterGate(replayAllowed)` after the caller's options on the worker it builds for `WithAutoMemoryWorker`;
-mirror workers and supplied workers receive no gate.
+The client composes drain, the write strategy's degraded state, and `WithReplayGate` in `ReplayAllowed`,
+and appends `WithClusterGate(ReplayAllowed)` after the caller's options on the worker it builds for `WithAutoMemoryWorker`;
+mirror workers and supplied workers receive no gate from the client.
+`ReplayAllowed` is exported, so a caller can put the same gate on a worker the client does not build:
+a worker built after the client takes the method value,
+and a worker supplied through `WithReplayWorker` reads the client through a pointer the caller stores after `NewCQLClient` returns, answering closed while it is nil.
+`ReplayAllowed` reads no session and has no closed-client check:
+after `Close` the drain flags keep their last value, while the strategy and the predicate can still change the answer.
 
 `newDegradedWriteReporter` resolves the degraded authority once at construction, before the gate is installed.
 It returns nil under exactly the conditions that leave `startRecoveryProbes` with no probe for the write strategy:
@@ -88,7 +93,7 @@ so a `ForceDegrade` in progress can be seen as degraded-and-unlatched for one `P
 - `replay/memory.go` → `(*MemoryReplayer).tryDequeueWithPriority`, `(*MemoryReplayer).requeue`
 - `replay/memory_retained.go` → `(*memoryBackend).park`, `(*memoryBackend).attemptRetained`, `(*memoryBackend).runRetained`, `(*memoryBackend).reparked`
 - `replay/nats_worker.go` → `(*natsBackend).holdWhileGated`, `(*natsBackend).nakTail`
-- `wiring.go` → `(*CQLClient).replayAllowed`, `newDegradedWriteReporter`, `(*degradedWriteReporter).holdsReplay`
+- `wiring.go` → `(*CQLClient).ReplayAllowed`, `newDegradedWriteReporter`, `(*degradedWriteReporter).holdsReplay`
 - `cql_client.go` → `degradedWriteReporter`
 - `recovery_probe.go` → `(*CQLClient).startRecoveryProbes`, `probeReporters`, `(*CQLClient).recoveryProbeLoop`
 - `policy/adaptive_write.go` → `(*AdaptiveDualWrite).ForceDegrade`, `(*AdaptiveDualWrite).IsLatched`

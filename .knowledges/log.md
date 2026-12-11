@@ -54,3 +54,8 @@
   The reopening invariant now states a due time, the scheduler joins the list of gate callers,
   and the `replay/memory_worker.go` and `replay/memory.go` digests are refreshed for priority-configuration changes the entry does not describe.
 * **Update**: [Client lifecycle order](/root/client-lifecycle-order.md) refreshes the `replay/worker.go` digest; the edit is a doc comment.
+* **Update**: [Cluster gate](/replay/cluster-gate.md) follows the rename of the client's gate to the exported `(*CQLClient).ReplayAllowed`,
+  and records that a caller can now put it on a worker the client does not build, directly or through a pointer stored after construction,
+  and that it has no closed-client check.
+* **Update**: [Client lifecycle order](/root/client-lifecycle-order.md) and [Observation hub](/root/observation-hub.md) refresh the `wiring.go` digest;
+  the edit renames the replay gate method and adds doc comments, neither of which those entries describe.
