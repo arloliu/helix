@@ -59,3 +59,9 @@
   and that it has no closed-client check.
 * **Update**: [Client lifecycle order](/root/client-lifecycle-order.md) and [Observation hub](/root/observation-hub.md) refresh the `wiring.go` digest;
   the edit renames the replay gate method and adds doc comments, neither of which those entries describe.
+* **Creation**: [NATS worker loop](/replay/nats-worker-loop.md) records where the size of a pull request is decided:
+  `fetchReplayMessages` caps it at the replayer's local `MaxRequestBatch`,
+  and each worker constructor treats a batch size above that limit in its own way.
+* **Update**: [Replay argument encoding](/replay/argument-encoding.md), [Cluster gate](/replay/cluster-gate.md) and [Client lifecycle order](/root/client-lifecycle-order.md) refresh digests only;
+  the edits to the files they cite add the pull request cap, its construction check and doc comments,
+  which those entries do not describe.

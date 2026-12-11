@@ -73,6 +73,9 @@ type NATSReplayerConfig struct {
 
 	// MaxRequestBatch is the maximum batch size for a single pull request.
 	// This limits memory consumption per fetch operation.
+	// Dequeue, DequeueByPriority and a worker's fetches ask for at most this many messages.
+	// Every process that shares the stream must set the same value;
+	// see [WithMaxRequestBatch].
 	// Default: 100
 	MaxRequestBatch int
 
@@ -315,6 +318,14 @@ func WithMaxAckPending(n int) NATSReplayerOption {
 //
 // This limits memory consumption per fetch operation on both the client
 // and server side.
+// The replayer creates its consumers with this limit, and the server refuses a pull that asks for more,
+// so [NATSReplayer.Dequeue], [NATSReplayer.DequeueByPriority] and a worker's fetches ask for at most n messages.
+// A NATS worker's batch size must not exceed it; see [WithBatchSize].
+//
+// Every process that shares the stream must set the same value.
+// The server enforces the limit stored on the shared consumers, which another process may have written,
+// while each replayer caps its requests at its own value:
+// a replayer whose value is higher than the stored one has its larger requests refused.
 //
 // Parameters:
 //   - n: Maximum batch size (default: 100)
@@ -576,7 +587,8 @@ func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload)
 // Parameters:
 //   - ctx: Context for cancellation
 //   - cluster: Target cluster to get messages for (ClusterA or ClusterB)
-//   - batchSize: Maximum number of messages to fetch
+//   - batchSize: Maximum number of messages to fetch;
+//     a value above the replayer's MaxRequestBatch fetches at most that many
 //
 // Returns:
 //   - []ReplayMessage: Batch of messages to process
@@ -614,7 +626,8 @@ func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, bat
 //   - ctx: Context for cancellation
 //   - cluster: Target cluster to get messages for (ClusterA or ClusterB)
 //   - priority: Priority level to fetch (PriorityHigh or PriorityLow)
-//   - batchSize: Maximum number of messages to fetch
+//   - batchSize: Maximum number of messages to fetch;
+//     a value above the replayer's MaxRequestBatch fetches at most that many
 //
 // Returns:
 //   - []ReplayMessage: Batch of messages to process
@@ -704,6 +717,18 @@ func (n *NATSReplayer) getOrCreateConsumer(
 	return consumer, nil
 }
 
+// cappedBatch returns how many messages a pull may ask for when its caller wants batchSize.
+// The server refuses a pull that asks for more than the consumer's MaxRequestBatch,
+// so the request is lowered to the limit this replayer creates its consumers with.
+// Zero is JetStream's "no limit" and lowers nothing.
+func (n *NATSReplayer) cappedBatch(batchSize int) int {
+	if limit := n.config.MaxRequestBatch; limit > 0 {
+		return min(batchSize, limit)
+	}
+
+	return batchSize
+}
+
 func (n *NATSReplayer) fetchReplayMessages(
 	ctx context.Context,
 	cluster types.ClusterID,
@@ -711,6 +736,9 @@ func (n *NATSReplayer) fetchReplayMessages(
 	consumer jetstream.Consumer,
 	batchSize int,
 ) ([]ReplayMessage, error) {
+	// Dequeue, DequeueByPriority and the worker all fetch through here, so this is the one place a request is capped.
+	batchSize = n.cappedBatch(batchSize)
+
 	// Fetch messages
 	fetchCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()

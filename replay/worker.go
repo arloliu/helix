@@ -23,6 +23,8 @@ type ExecuteFunc func(ctx context.Context, payload types.ReplayPayload) error
 // WorkerConfig configures the replay worker.
 type WorkerConfig struct {
 	// BatchSize is the number of messages to fetch per dequeue operation.
+	// A NATS worker asks for at most the replayer's MaxRequestBatch per fetch, whatever this is set to;
+	// see [WithBatchSize].
 	// Default: 100
 	BatchSize int
 
@@ -176,6 +178,13 @@ func DefaultWorkerConfig() WorkerConfig {
 type WorkerOption func(*WorkerConfig)
 
 // WithBatchSize sets the batch size for dequeue operations.
+//
+// On a NATS worker the batch size must not exceed the replayer's [WithMaxRequestBatch],
+// because the server refuses a pull that asks for more.
+// [NewNATSWorkerChecked] rejects a larger batch size.
+// [NewNATSWorker] logs a warning through the worker's logger when it is built,
+// and each of its fetches asks for the limit instead.
+// Both apply to the default batch size of 100 as well, when the replayer's limit is lower.
 func WithBatchSize(n int) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.BatchSize = n

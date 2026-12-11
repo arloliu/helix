@@ -645,10 +645,22 @@ func (b *natsBackend) clusterName(cluster types.ClusterID) string {
 //
 // For production configuration that should fail fast on invalid inputs,
 // use [NewNATSWorkerChecked].
+//
+// A batch size above the replayer's [WithMaxRequestBatch] is not an error here:
+// the worker logs one warning when it is built and each fetch asks for the limit instead.
 func NewNATSWorker(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOption) *Worker {
 	config := buildWorkerConfig(opts...)
 	normalizeWorkerConfig(&config)
 	finalizeWorkerConfig(&config)
+
+	if err := validateNATSBatchSize(config.BatchSize, replayer); err != nil {
+		// A usable value exists, the limit itself, and every fetch is capped at it,
+		// so this constructor reports the mismatch and keeps working.
+		config.Logger.Warn("replay worker batch size is above the replayer's request limit; every fetch asks for the limit instead",
+			"batchSize", config.BatchSize,
+			"error", err.Error(),
+		)
+	}
 
 	return newNATSWorkerWithConfig(config, replayer, execute,
 		joinValidationErrors(
@@ -660,6 +672,10 @@ func NewNATSWorker(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOp
 // NewNATSWorkerChecked creates a worker that processes messages from a
 // NATSReplayer and returns a validation error when constructor inputs or
 // option values are invalid.
+//
+// It also rejects a batch size above the replayer's [WithMaxRequestBatch],
+// which the server would refuse on every fetch;
+// see [WithBatchSize].
 //
 // Parameters:
 //   - replayer: The NATS replayer to consume from
@@ -675,6 +691,7 @@ func NewNATSWorkerChecked(replayer *NATSReplayer, execute ExecuteFunc, opts ...W
 		validateWorkerInputsForChecked(natsWorkerComponent, replayer != nil, execute),
 		validateWorkerConfigForChecked(config, natsWorkerComponent),
 		validateNATSRetryBudget(config.RetryPolicy, replayer),
+		validateNATSBatchSize(config.BatchSize, replayer),
 	)
 	if validationErr != nil {
 		return nil, validationErr

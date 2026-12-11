@@ -222,8 +222,9 @@ func (h *workerHarness) stop(t *testing.T) {
 // these tests, so no locking is needed around the batches slice.
 type fakeFetchConsumer struct {
 	jetstream.Consumer
-	batches []jetstream.MessageBatch
-	events  chan testEvent
+	batches   []jetstream.MessageBatch
+	events    chan testEvent
+	requested []int // the batch size of every Fetch call, in order
 }
 
 // Info satisfies the worker's periodic backlog-depth refresh; the fake has
@@ -232,7 +233,8 @@ func (f *fakeFetchConsumer) Info(context.Context) (*jetstream.ConsumerInfo, erro
 	return &jetstream.ConsumerInfo{}, nil
 }
 
-func (f *fakeFetchConsumer) Fetch(int, ...jetstream.FetchOpt) (jetstream.MessageBatch, error) {
+func (f *fakeFetchConsumer) Fetch(batchSize int, _ ...jetstream.FetchOpt) (jetstream.MessageBatch, error) {
+	f.requested = append(f.requested, batchSize)
 	batch := f.batches[0]
 	if len(f.batches) > 1 {
 		f.batches = f.batches[1:]

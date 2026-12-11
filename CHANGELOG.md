@@ -64,6 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Stop` waits for one that does not, however long it takes.
   The `ReplayWorker` interface now states the same requirement for a custom worker handed to `WithReplayWorker`:
   `Close` closes the sessions as soon as its `Stop` returns.
+- **`replay.NewNATSWorkerChecked` rejects a batch size above the replayer's `WithMaxRequestBatch`.**
+  It returns a `types.OptionError` naming `WithBatchSize`,
+  also when the batch size is the default of 100 and the replayer's limit is lower.
+  It used to accept that combination and return a worker that never fetched a message.
+  `NewNATSWorker` still accepts it:
+  it logs one warning when the worker is built, and each fetch asks for the limit instead.
+- **`NATSReplayer.Dequeue` and `DequeueByPriority` return at most `MaxRequestBatch` messages**
+  when `batchSize` is above the replayer's limit, where they failed with the server's `Exceeded MaxRequestBatch` error.
 
 ### Fixed
 
@@ -92,6 +100,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The gate is therefore also called on that scheduler goroutine, which both clusters share,
   so a gate that blocks stalls both clusters' retries.
   When the gate reopens, each released payload is checked twice, once by the scheduler and once before its attempt.
+- **A NATS worker whose batch size is above the replayer's `WithMaxRequestBatch` fetches again.**
+  The server refused every pull of such a worker, so it replayed nothing and logged an error for each attempt.
+  Every pull is now capped at the replayer's own limit.
+  The cap reads the replayer's configuration and not the consumer,
+  so a consumer whose limit another process lowered still refuses a larger request:
+  every process that shares a stream must set the same `WithMaxRequestBatch`.
 
 ## [1.12.0] — 2026-11-14
 

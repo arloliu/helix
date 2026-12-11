@@ -191,6 +191,10 @@ ClusterWriteTimeout` rather than `MaxAttempts x ExecuteTimeout`.
 - `NewMemoryWorkerChecked` and `NewNATSWorkerChecked`
     return `error` (joined `*types.OptionError`) when constructor inputs
     or options are invalid.
+- A NATS worker's batch size (100 by default) must not exceed the replayer's `WithMaxRequestBatch`,
+    because the server refuses a pull that asks for more.
+    `NewNATSWorkerChecked` rejects a larger batch size.
+    `NewNATSWorker` logs one warning when the worker is built, and each fetch asks for the limit instead.
 
 The memory worker runs one dequeue loop per cluster
 and dispatches retry attempts to a bounded goroutine pool (default 100) shared by both,
@@ -886,16 +890,23 @@ client-side timestamp, so storing one of them is correct.
 | `WithPublishTimeout(d)` | 5s | Publish timeout |
 | `WithDuplicateWindow(d)` | server default (2m) | How long the stream remembers a message id, see [Message ids](#message-ids) |
 | `WithMaxAckPending(n)` | 1000 | Max unacked messages per consumer (backpressure) |
-| `WithMaxRequestBatch(n)` | 100 | Max batch size per pull request |
+| `WithMaxRequestBatch(n)` | 100 | Max batch size per pull request. `Dequeue`, `DequeueByPriority` and a worker's fetches ask for at most this many messages. Set the same value in every process that shares the stream, see below |
 | `WithAckWait(d)` | 30s | Time before unacked message is redelivered |
 | `WithMaxDeliver(n)` | 5 | Max delivery attempts before dropping message (`RetryBounded` only; `RetryWhileRetained` sets the consumer to unlimited deliveries) |
 | `WithOnCorruptMessage(fn)` | nil | Callback invoked with the decode error when a message that cannot be decoded is terminated |
+
+Every process that shares a stream must set the same `WithMaxRequestBatch`.
+The server enforces the limit stored on the shared consumers, which another process may have written,
+while each replayer caps its requests at its own value.
+A replayer whose value is higher than the stored one has every request above the stored limit refused.
+A worker whose fetches are refused that way logs an error for each one,
+and replays nothing until the consumers carry a limit at or above the size of its requests again.
 
 ### Worker Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `WithBatchSize(n)` | 100 | Messages per dequeue (NATS only) |
+| `WithBatchSize(n)` | 100 | Messages per dequeue (NATS only). Must not exceed the replayer's `WithMaxRequestBatch`, see [Replay Worker](#replay-worker-consumer) |
 | `WithPollInterval(d)` | 100ms | Polling interval when idle |
 | `WithRetryDelay(d)` | 100ms | Base retry delay; doubles after every failed attempt |
 | `WithMaxRetryDelay(d)` | 30s | Maximum retry delay |

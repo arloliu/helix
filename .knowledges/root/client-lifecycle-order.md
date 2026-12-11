@@ -12,7 +12,7 @@ sources:
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 3b38f02}
   - {resource: mirror_dispatch.go, digest: sha256:2cfa64f1379d0b49, revision: 3b38f02}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 3b38f02}
-  - {resource: replay/worker.go, digest: sha256:39f01033c332350e, revision: 9416532}
+  - {resource: replay/worker.go, digest: sha256:cbf8784e7748a541, revision: 9416532}
 ---
 
 # What it does
