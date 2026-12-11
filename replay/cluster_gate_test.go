@@ -15,9 +15,9 @@ import (
 )
 
 // gateSwitch is a cluster gate a test flips.
-// checks counts how often the worker consulted it: the worker parks a refused
-// payload for exactly one poll interval, so a rising count is the worker's own
-// clock and stands in for the wall-clock sleeps these tests used to take.
+// checks counts how often the worker consulted it.
+// The cluster's dequeue loop asks the gate on every poll while the cluster is gated,
+// so a rising count is the worker's own clock and stands in for the wall-clock sleeps these tests used to take.
 type gateSwitch struct {
 	open   atomic.Bool
 	checks atomic.Int32
@@ -73,9 +73,9 @@ func TestMemoryWorker_RetainedGateParksWithoutSpendingWindow(t *testing.T) {
 	enqueueN(t, replayer, 2, types.ClusterA)
 	startWorker(t, worker)
 
-	// Each refusal parks a payload for one poll interval, so gate checks measure
-	// the gated stretch: 2 payloads at a 2ms poll means 50 checks put at least
-	// one of them through 24 refusals, well past the 40ms retry window.
+	// The gate is closed from the start, so the dequeue loop refuses the cluster and the payloads stay queued:
+	// they never reach the retained scheduler, and their retry window, which starts at a first attempt, never starts.
+	// The loop asks the gate once per 2ms poll, so 50 checks run well past the 40ms retry window.
 	awaitChecks(t, gate, 0, 50, "the worker must keep parking the payloads past the retry window")
 	require.Zero(t, executed.Load(), "a gated cluster is never executed against")
 	require.Equal(t, 2, replayer.PendingByCluster(types.ClusterA), "parked payloads keep their slots")
@@ -117,10 +117,10 @@ func TestMemoryWorker_RetainedGateParksRetries(t *testing.T) {
 
 	awaitExecuted(t, &executed, 1)
 	gate.open.Store(false) // close before the retry is due
-	// Nothing else is queued, so the next gate check can only come from the
-	// retry falling due. Three of them prove the retry delay elapsed and the
-	// closed gate turned the retry away each time.
-	awaitChecks(t, gate, gate.checks.Load(), 3, "the retry must come due and be refused by the closed gate")
+	// The dequeue loop asks the gate on every 2ms poll, so these checks come from it,
+	// long before the 200ms retry falls due.
+	// They show the gate was closed while the retry was still waiting, not that the retry itself was refused.
+	awaitChecks(t, gate, gate.checks.Load(), 3, "the gate must be seen closed while the retry waits")
 	require.Equal(t, int32(1), executed.Load(), "the retry waits while the gate is closed")
 
 	gate.open.Store(true)

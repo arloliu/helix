@@ -505,8 +505,10 @@ func WithBehaviorProfile(profile BehaviorProfile) Option {
 //
 // Queued payloads for a gated cluster stay queued without consuming
 // attempts or their retry window,
-// and execution resumes within the worker's poll interval once the gate
-// opens.
+// and after a refusal the next check of a held payload becomes due within the worker's poll interval.
+// That is a due time, not a time by which replay has resumed:
+// on the memory worker the check waits for the retained scheduler to reach it,
+// and the attempt then needs a slot in the shared retry pool.
 // Use it to quarantine a cluster during a repair or a schema change,
 // or to hold replay back until a returning cluster is ready for writes.
 // Mirror workers are never gated by the source client,

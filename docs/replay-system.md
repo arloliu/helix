@@ -151,7 +151,7 @@ the call would wait for itself, and every other `Stop()` and `Close()` would wai
 | `WithOnSuccess`, `WithOnError` | The same goroutines as the executor |
 | `WithOnDrop` | The same goroutines, and the shutdown sweep while `Stop()` is waiting |
 | `WithReplayClassifier` | The same goroutines, after a failed attempt under `RetryWhileRetained` |
-| `WithClusterGate` | Both cluster loops, and the retry-pool goroutines on the memory worker |
+| `WithClusterGate` | Both cluster loops, and on the memory worker the retry-pool goroutines and the retained scheduler both clusters share |
 | Metrics collector (`WithWorkerMetrics`, or the client's) | Every worker goroutine, the eviction watch included |
 | `WithWorkerLogger` | Every worker goroutine |
 | Event emitter (`SetEventEmitter`) | The eviction watch, inline |
@@ -1159,8 +1159,14 @@ The replay worker consults a cluster gate before every execution attempt:
 `replay.WithClusterGate(func(types.ClusterID) bool)` on either backend, and repeated gates compose by
 AND. A gated cluster's payloads stay queued (memory) or server-side (NATS) without consuming an
 attempt or the retry window; a NATS batch already fetched is kept in progress rather than NAK'd, so a
-bounded consumer's delivery budget is never spent while gated. Execution resumes within
-`PollInterval` once the gate opens.
+bounded consumer's delivery budget is never spent while gated.
+After a refusal, the next check of a held payload becomes due within `PollInterval`.
+That is a due time, not a time by which replay has resumed:
+on the memory worker the check is subject to the retained scheduler's progress,
+so a large retained backlog can delay it,
+and a permitted payload then needs a free slot in the retry pool both clusters share.
+While a cluster's gate is closed,
+the memory worker asks it about that cluster's parked payloads once per `PollInterval`, not once per payload.
 
 A `helix.NewCQLClient` with `WithAutoMemoryWorker` installs its own gate on the worker it builds:
 replay never runs against a draining cluster, and `helix.WithReplayGate(func(helix.ClusterID) bool)`
@@ -1317,7 +1323,10 @@ so a cluster sees at most one replay attempt at a time from each worker process.
 To hold replay back while a cluster warms up, close its gate:
 `helix.WithReplayGate` on a client-built worker, or `replay.WithClusterGate` on a worker you build
 (see [Hold Replay Back per Cluster](#9-hold-replay-back-per-cluster)).
-Payloads stay queued without spending an attempt, and replay resumes within `PollInterval` once the gate opens.
+Payloads stay queued without spending an attempt.
+Once the gate opens, a held payload's next check is due within `PollInterval`;
+on the memory worker it is subject to the retained scheduler's progress,
+and execution also needs a free slot in the retry pool.
 
 ---
 

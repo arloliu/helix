@@ -154,6 +154,8 @@ func (b *memoryBackend) attemptRetained(it *retainedItem) {
 
 // park schedules an item the gate refused for another look after one
 // PollInterval, counting no attempt against it.
+// When that look falls due, runRetained asks the gate through reparked on its own goroutine,
+// and dispatches the item only once the gate permits it.
 func (b *memoryBackend) park(it *retainedItem) {
 	now := time.Now()
 	if it.gatedSince.IsZero() {
@@ -217,6 +219,7 @@ func (b *memoryBackend) dropRetained(it *retainedItem, err error, reason string)
 
 // runRetained dispatches due items to the bounded retry pool until the
 // worker stops.
+// A due item that is already parked stays on this goroutine while its cluster's gate is closed (see reparked).
 // An item popped but not dispatched because of shutdown goes back to the
 // scheduler so drainRetained can report it.
 func (b *memoryBackend) runRetained() {
@@ -226,9 +229,19 @@ func (b *memoryBackend) runRetained() {
 	timer.Stop()
 	defer timer.Stop()
 
+	closedUntil := make(map[types.ClusterID]time.Time, memoryDequeueLoops)
 	for {
-		it, wait, queued := b.sched.next(time.Now())
+		// Checked on every pass: a backlog that is always due never reaches the waits below.
+		if b.stopping() {
+			return
+		}
+
+		now := time.Now()
+		it, wait, queued := b.sched.next(now)
 		if it != nil {
+			if b.reparked(it, now, closedUntil) {
+				continue
+			}
 			select {
 			case b.retrySem <- struct{}{}:
 			case <-b.stopCh:
@@ -257,6 +270,29 @@ func (b *memoryBackend) runRetained() {
 		case <-due:
 		}
 	}
+}
+
+// reparked puts a due item that is already parked back on the scheduler
+// while its cluster's gate is closed, and reports whether it did.
+// A closed answer is reused for one PollInterval,
+// so a parked backlog costs one gate call per cluster per interval instead of one per item;
+// a permitted answer is not remembered.
+// The item's attempt count and retry-window fields are left alone.
+func (b *memoryBackend) reparked(it *retainedItem, now time.Time, closedUntil map[types.ClusterID]time.Time) bool {
+	if it.gatedSince.IsZero() {
+		return false
+	}
+	cluster := it.payload.TargetCluster
+	if !now.Before(closedUntil[cluster]) {
+		if b.config.allows(cluster) {
+			return false
+		}
+		closedUntil[cluster] = now.Add(b.config.PollInterval)
+	}
+	it.dueAt = closedUntil[cluster]
+	b.sched.push(it)
+
+	return true
 }
 
 // drainRetained drops every item still waiting for an attempt.
