@@ -320,42 +320,216 @@ func TestNATSBackend_StopCancelsInFlightExecute(t *testing.T) {
 	require.Zero(t, failures.Load(), "an attempt Stop cancelled is not a failed attempt")
 }
 
-// TestNATSBackend_StopCancelsAParkedDepthRead proves Stop does not wait for
-// a depth read the server is not answering, and that the fetch it cuts
-// short on the way out is not reported as a dequeue failure.
-func TestNATSBackend_StopCancelsAParkedDepthRead(t *testing.T) {
-	stream := &parkedStream{entered: make(chan struct{})}
-	consumer := &fakeFetchConsumer{batches: []jetstream.MessageBatch{
-		fakeBatchWithMessagesAndError(t, 0, errors.New("fetch cut short")),
-	}}
-	replayer := newReplayerWithFakeConsumer("helix-worker-high-A", consumer)
-	replayer.stream = stream
+// deafStream parks Info until released and ignores its context, like a call that cannot be cancelled.
+type deafStream struct {
+	jetstream.Stream
+	entered chan struct{}
+	release chan struct{}
+}
 
+func (s *deafStream) Info(context.Context, ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
+	close(s.entered)
+	<-s.release
+
+	return nil, errors.New("released")
+}
+
+// gatedDepthReader returns a backend whose only work is the depth read on stream:
+// its gate is closed, so the fetch loop waits at the gate until the worker is stopped,
+// and no tick is sent, so the read at start is the only one.
+func gatedDepthReader(stream jetstream.Stream) *natsBackend {
+	cfg := newTestNATSBackendConfig()
+	WithClusterGate(func(types.ClusterID) bool { return false })(&cfg)
+
+	return &natsBackend{
+		replayer:    &NATSReplayer{stream: stream},
+		config:      &cfg,
+		backoffWait: func(time.Duration) <-chan time.Time { return nil }, // never fires; the test stops the worker
+		loopTicks:   newTickSeam().ticks,
+	}
+}
+
+// TestNATSBackend_StopCancelsADepthReadInFlightAndStartJoinsIt proves both halves of how start ends a depth read:
+// Stop cancels the read through its context, so a server that stops answering does not hold Stop for the read's timeout,
+// and start does not return while the goroutine that reads is still running.
+func TestNATSBackend_StopCancelsADepthReadInFlightAndStartJoinsIt(t *testing.T) {
+	t.Run("a read that ends with its context", func(t *testing.T) {
+		stream := &parkedStream{entered: make(chan struct{})}
+		stop, returned := runStart(t, gatedDepthReader(stream))
+		awaitClosed(t, stream.entered, "the depth read never began")
+
+		stop()
+
+		awaitClosed(t, returned, "Stop waited for the parked depth read instead of cancelling it")
+	})
+
+	t.Run("a read that ignores its context until released", func(t *testing.T) {
+		stream := &deafStream{entered: make(chan struct{}), release: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(stream.release) })
+		stop, returned := runStart(t, gatedDepthReader(stream))
+		t.Cleanup(release) // registered after the join, so it runs before it
+		awaitClosed(t, stream.entered, "the depth read never began")
+
+		stop()
+
+		select {
+		case <-returned:
+			t.Fatal("start returned while the goroutine it launched was still in the depth read")
+		case <-time.After(100 * time.Millisecond):
+		}
+		release()
+		awaitClosed(t, returned, "start did not return after the depth read ended")
+	})
+}
+
+// parkedFetchConsumer parks Fetch until released and then fails it.
+type parkedFetchConsumer struct {
+	jetstream.Consumer
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *parkedFetchConsumer) Fetch(int, ...jetstream.FetchOpt) (jetstream.MessageBatch, error) {
+	close(c.entered)
+	<-c.release
+
+	return nil, errors.New("fetch cut short")
+}
+
+// TestNATSBackend_FetchCutShortByStopIsNotADequeueFailure proves a fetch that fails after Stop logs no error.
+// The fetch is released only after the stop channel has closed,
+// so the stop can be seen when the fetch returns, whether or not the stop context has been cancelled by then.
+func TestNATSBackend_FetchCutShortByStopIsNotADequeueFailure(t *testing.T) {
+	consumer := &parkedFetchConsumer{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(consumer.release) })
 	logger := &recordingWorkerLogger{}
 	cfg := newTestNATSBackendConfig()
 	cfg.Logger = logger
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
 	b := &natsBackend{
-		replayer:    replayer,
+		replayer:    newReplayerWithFakeConsumer(workerConsumerName("high", types.ClusterA), consumer),
 		config:      &cfg,
-		stopCh:      stop,
-		wg:          &wg,
 		backoffWait: func(time.Duration) <-chan time.Time { return nil }, // never fires; the test stops the worker
 	}
-	wg.Add(1)
-	go b.start(types.ClusterA)
-	<-stream.entered
+	stop, returned := runStart(t, b)
+	t.Cleanup(release) // registered after the join, so it runs before it
 
-	close(stop)
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("Stop waited for the parked depth read instead of cancelling it")
-	}
+	awaitClosed(t, consumer.entered, "the fetch never began")
+	stop()
+	release()
+
+	awaitClosed(t, returned, "start must return once the fetch has ended")
 	require.Zero(t, logger.errorCount.Load(), "a fetch cut short by Stop is not a dequeue failure")
+}
+
+// TestNATSBackend_ReadsDepthWhileTheFetchLoopIsBusy proves the depth gauge does not freeze behind the fetch loop:
+// while that loop is kept busy by its first batch, the depth is still read on every tick.
+func TestNATSBackend_ReadsDepthWhileTheFetchLoopIsBusy(t *testing.T) {
+	tests := []struct {
+		name string
+		// occupy keeps the fetch loop busy with its first batch.
+		// busy closes once the loop is there, and release lets it go.
+		occupy func(b *natsBackend) (busy <-chan struct{}, release func())
+	}{
+		{
+			name: "a fetched batch is held behind a gate that closed after the fetch",
+			occupy: func(b *natsBackend) (<-chan struct{}, func()) {
+				// Open for the check before the fetch and closed from then on, so the fetched batch is held.
+				var gateCalls atomic.Int32
+				WithClusterGate(func(types.ClusterID) bool { return gateCalls.Add(1) == 1 })(b.config)
+
+				// The fetch returns messages, so the first wait the worker asks for is the hold's own.
+				held := make(chan struct{})
+				var first sync.Once
+				b.backoffWait = func(time.Duration) <-chan time.Time {
+					first.Do(func() { close(held) })
+
+					return nil // never fires; the test stops the worker
+				}
+
+				return held, func() {}
+			},
+		},
+		{
+			name: "one attempt blocks",
+			occupy: func(b *natsBackend) (<-chan struct{}, func()) {
+				entered, blocked := make(chan struct{}), make(chan struct{})
+				var first sync.Once
+				b.execute = func(context.Context, types.ReplayPayload) error {
+					first.Do(func() {
+						close(entered)
+						<-blocked
+					})
+
+					return nil
+				}
+
+				return entered, sync.OnceFunc(func() { close(blocked) })
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			consumer := &fakeFetchConsumer{batches: []jetstream.MessageBatch{fakeBatchWithMessagesAndError(t, 3, nil)}}
+			replayer := newReplayerWithFakeConsumers(map[string]jetstream.Consumer{
+				workerConsumerName("high", types.ClusterA): consumer,
+				workerConsumerName("low", types.ClusterA):  consumer,
+			})
+			replayer.stream = &backlogStream{msgs: 3}
+
+			gauge := newDepthGauge()
+			cfg := newTestNATSBackendConfig()
+			cfg.Metrics = gauge
+			seam := newTickSeam()
+			b := &natsBackend{
+				replayer:    replayer,
+				config:      &cfg,
+				execute:     func(context.Context, types.ReplayPayload) error { return nil },
+				backoffWait: func(time.Duration) <-chan time.Time { return nil }, // never fires; the test stops the worker
+				loopTicks:   seam.ticks,
+			}
+			busy, release := tt.occupy(b)
+			stop, returned := runStart(t, b)
+			t.Cleanup(release) // registered after the join, so it runs before it
+
+			// The read at start is taken first, so it is not counted as a read while the loop is busy.
+			require.Equal(t, 3, gauge.next(t, "the depth read at start"))
+			awaitClosed(t, busy, "the fetch loop never became busy")
+
+			for range 2 {
+				seam.tick(t, natsHousekeepingLoop, types.ClusterA)
+				require.Equal(t, 3, gauge.next(t, "a depth read while the fetch loop is busy"))
+			}
+
+			release()
+			stop()
+			awaitClosed(t, returned, "start must return once the worker is stopped")
+			require.Empty(t, gauge.reported, "one read at start, one for each tick, and no other")
+			require.Equal(t, depthRefreshInterval, seam.intervalOf(natsHousekeepingLoop, types.ClusterA),
+				"the loop asks for the depth refresh interval")
+		})
+	}
+}
+
+// TestNATSBackend_FailedDepthReadReportsNothingAndTheLoopCarriesOn proves a depth read that fails is not the last one:
+// it reports nothing, and the next tick reads again.
+func TestNATSBackend_FailedDepthReadReportsNothingAndTheLoopCarriesOn(t *testing.T) {
+	gauge := newDepthGauge()
+	logger := &recordingWorkerLogger{}
+	seam := newTickSeam()
+	b := gatedDepthReader(&backlogStream{msgs: 5, failures: 1})
+	b.config.Metrics = gauge
+	b.config.Logger = logger
+	b.loopTicks = seam.ticks
+	stop, returned := runStart(t, b)
+
+	// The loop takes a tick only between passes, so the read at start has failed by the time this one is accepted.
+	seam.tick(t, natsHousekeepingLoop, types.ClusterA)
+	require.Equal(t, 5, gauge.next(t, "the depth read after the failed one"))
+
+	stop()
+	awaitClosed(t, returned, "start must return once the worker is stopped")
+	require.Empty(t, gauge.reported, "the failed read reported nothing")
+	require.Len(t, logger.matching("debug", "failed to read replay backlog depth"), 1, "and it was logged once")
 }
 
 // TestNATSBackend_ProcessMessages_NakErrorsAreNonBlocking verifies that an

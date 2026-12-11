@@ -15,6 +15,94 @@ import (
 	"github.com/arloliu/helix/types"
 )
 
+// tickSeam stands in for natsBackend.loopTicks.
+// It hands each background loop of each cluster its own unbuffered tick channel,
+// so a pass after the one at start runs only when a test sends a tick, never on a clock.
+// A seam that is sent no tick keeps a loop to its first pass.
+type tickSeam struct {
+	mu    sync.Mutex
+	loops map[tickedLoopKey]*tickedLoop
+}
+
+type tickedLoopKey struct {
+	loop    natsLoop
+	cluster types.ClusterID
+}
+
+// tickedLoop is what the seam holds for one loop of one cluster.
+type tickedLoop struct {
+	ticks    chan time.Time
+	stopped  chan struct{} // closed by the stop function the loop was given: the loop will not receive again
+	interval time.Duration // the interval the loop asked for
+}
+
+func newTickSeam() *tickSeam {
+	return &tickSeam{loops: make(map[tickedLoopKey]*tickedLoop)}
+}
+
+// of returns the entry for a loop, creating it on first use, so a test may tick a loop before the loop has asked.
+func (s *tickSeam) of(loop natsLoop, cluster types.ClusterID) *tickedLoop {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := tickedLoopKey{loop: loop, cluster: cluster}
+	if s.loops[key] == nil {
+		s.loops[key] = &tickedLoop{ticks: make(chan time.Time), stopped: make(chan struct{})}
+	}
+
+	return s.loops[key]
+}
+
+// ticks implements the natsBackend.loopTicks seam.
+func (s *tickSeam) ticks(loop natsLoop, cluster types.ClusterID, interval time.Duration) (<-chan time.Time, func()) {
+	l := s.of(loop, cluster)
+	s.mu.Lock()
+	l.interval = interval
+	s.mu.Unlock()
+
+	return l.ticks, sync.OnceFunc(func() { close(l.stopped) })
+}
+
+// intervalOf returns the interval a loop asked for, zero if it has not asked yet.
+func (s *tickSeam) intervalOf(loop natsLoop, cluster types.ClusterID) time.Duration {
+	l := s.of(loop, cluster)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return l.interval
+}
+
+// tick forces one pass of a loop.
+// A loop receives only between passes, so an accepted tick also proves that the pass before it has finished.
+// The send cannot hang: it fails the test if the loop has exited, or has not taken the tick within eventTimeout.
+func (s *tickSeam) tick(t *testing.T, loop natsLoop, cluster types.ClusterID) {
+	t.Helper()
+
+	l := s.of(loop, cluster)
+	select {
+	case l.ticks <- time.Time{}:
+	case <-l.stopped:
+		t.Fatalf("loop %d of cluster %s exited before the tick", loop, cluster)
+	case <-time.After(eventTimeout):
+		t.Fatalf("loop %d of cluster %s did not take the tick", loop, cluster)
+	}
+}
+
+// runStart runs b.start for cluster A on a stop channel and a wait group of its own.
+// It returns the function that closes the stop channel and a channel that closes when start has returned.
+// The cleanup startWorker registers stops the worker and waits for start to return,
+// so a test registers the release of anything it parks after this call, and the release then runs first.
+func runStart(t *testing.T, b *natsBackend) (stop func(), returned <-chan struct{}) {
+	t.Helper()
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	b.stopCh, b.wg = stopCh, &wg
+	h := startWorker(t, b, stopCh, &wg, nil)
+
+	return func() { h.once.Do(func() { close(stopCh) }) }, inBackground(wg.Wait)
+}
+
 // Under RetryWhileRetained every message in a batch is marked in progress
 // before it is executed, so a slow batch does not outlive AckWait and get
 // redelivered mid-flight.
