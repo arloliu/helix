@@ -262,6 +262,9 @@ For slice methods, FallbackRead only recovers the **entire-partition-missing** c
 
 If row-level completeness is critical, the replay system must converge the clusters before the read rather than relying on FallbackRead to compensate at read time.
 
+The same holds for `Iter`, with or without FallbackRead, and no multi-row read has a counterpart to `ScanVerified`:
+a lagging cluster returns the rows it has, and nothing marks the result as partial.
+
 ## ScanVerified: Caller-Verified Rows
 
 `Query.ScanVerified(accept)` covers the stale-row case for a single-row read.

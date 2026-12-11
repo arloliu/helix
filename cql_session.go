@@ -256,6 +256,16 @@ type Query interface {
 	// [types.DualClusterError], which is not replayed and does not prove
 	// the write was not applied.
 	//
+	// A nil result does not say that both clusters hold the write.
+	// The other cluster's leg may have failed and been enqueued for replay,
+	// or may still be running in the background under AdaptiveDualWrite.
+	// A background leg is enqueued only once it fails,
+	// so a process that exits first leaves no replay record for it.
+	// With no [Replayer] configured, or with its queue full, a failed leg is dropped
+	// and the write stays on one cluster until it is written again.
+	// A dropped leg is reported through [WithOnReplayDropped] and
+	// [types.EventReplayDropped], never through the returned error.
+	//
 	// The contents of byte-slice arguments are copied before the write is
 	// dispatched, so a buffer may be reused as soon as this call returns even
 	// while a cluster leg is still in flight.
