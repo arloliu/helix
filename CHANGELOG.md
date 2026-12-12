@@ -178,6 +178,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The age gauge now carries the age, and each counter appears the first time it is counted,
   so an alert on the age gauge that never fired on this wiring can start to fire, which is the alert working.
   A worker built with `WithWorkerMetrics`, and the worker `WithAutoMemoryWorker` builds, were not affected.
+- **`NATSReplayer.Enqueue`, `Pending` and `PendingByCluster` no longer wait while a consumer is being created.**
+  A fetch that has to create its consumer holds the replayer's lock until the server has answered,
+  and those three calls took the same lock to see whether the replayer was closed.
+  So a write whose failed leg was being enqueued could wait out a slow consumer creation,
+  and only then begin the publish that `WithPublishTimeout` bounds.
+  The three calls now read the closed state without the lock.
+  Every fetch, `Close` and building a `RetryWhileRetained` worker on the replayer still wait for a creation in flight.
 
 ## [1.12.0] — 2026-11-14
 
