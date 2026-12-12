@@ -696,7 +696,7 @@ func (b *natsBackend) processMessages(ctx context.Context, msgs []ReplayMessage,
 
 			if isLastAttempt {
 				// This is the last attempt: the server will not deliver
-				// the message again whether or not it accepts the Term, so
+				// the message again whether or not the Term is sent or arrives, so
 				// the drop is recorded either way.
 				b.termMessage(msg, "max retries exceeded")
 				b.recordDrop(msg, err, types.ReplayDropMaxAttempts)
@@ -779,9 +779,11 @@ func (b *natsBackend) holdWhileGated(tail []ReplayMessage) bool {
 // asks the server to redeliver after the backoff delay, for as long as the
 // stream retains the message.
 //
-// The budget is released only once the server accepts the Term. A refused
-// Term brings the message back after AckWait, and it is terminated again
-// then rather than starting a fresh budget.
+// The budget is released once the Term has been sent, the client call having returned nil.
+// A Term that could not be sent keeps it: the message comes back after AckWait,
+// and it is terminated again then rather than starting a fresh budget.
+// A Term that was sent and never reaches the server brings the message back too,
+// and then with a fresh budget and, at its end, a second drop report.
 func (b *natsBackend) settleRetained(msg ReplayMessage, err error) {
 	disposition := b.config.Classifier(err)
 	attempt := int(min(msg.DeliveryCount, 1<<30)) //nolint:gosec // clamped before conversion
@@ -824,8 +826,8 @@ func (b *natsBackend) countDeadLetter(seq uint64) int {
 	return b.deadLetters[seq]
 }
 
-// forgetDeadLetters clears the dead-letter count once a message leaves the
-// stream.
+// forgetDeadLetters clears the dead-letter count once the worker has sent a Term
+// or an acknowledgement for the message.
 func (b *natsBackend) forgetDeadLetters(seq uint64) {
 	b.dlMu.Lock()
 	delete(b.deadLetters, seq)
@@ -835,7 +837,7 @@ func (b *natsBackend) forgetDeadLetters(seq uint64) {
 // forgetDeadLettersBelow clears the dead-letter counts of every sequence
 // the stream has dropped below firstSeq.
 //
-// A budget is otherwise released only when this worker's Term is accepted,
+// A budget is otherwise released only when this worker sends a Term or an acknowledgement for it,
 // so a payload the stream removed some other way — MaxAge, DiscardOld, a
 // purge — would keep its entry for as long as the process runs. The
 // sequence at firstSeq is still in the stream and is kept; an empty stream
@@ -850,7 +852,7 @@ func (b *natsBackend) forgetDeadLettersBelow(firstSeq uint64) {
 	maps.DeleteFunc(b.deadLetters, func(seq uint64, _ int) bool { return seq < firstSeq })
 }
 
-// recordDrop reports a permanently dropped message; the reason is one of
+// recordDrop reports a drop of a message the worker gave up on; the reason is one of
 // the types.ReplayDrop constants.
 func (b *natsBackend) recordDrop(msg ReplayMessage, err error, reason string) {
 	b.config.observeDrop(msg.Payload, err, reason,
@@ -934,9 +936,10 @@ func (b *natsBackend) nakMessage(msg ReplayMessage, reason string, delay time.Du
 	}
 }
 
-// observeCorrupt records a message the replayer terminated at decode; the
-// worker owns the metrics and the logger, so it reports on the replayer's
-// behalf.
+// observeCorrupt records a delivery the replayer could not decode, once it has sent a Term for it or failed to,
+// with termErr the error of a Term that could not be sent.
+// The log line makes no claim that the server removed the message.
+// The worker owns the metrics and the logger, so it reports on the replayer's behalf.
 func (b *natsBackend) observeCorrupt(cluster types.ClusterID, streamSeq uint64, decodeErr, termErr error) {
 	stream := b.config.streamMetrics()
 	stream.IncReplayCorrupt(cluster)
@@ -949,12 +952,12 @@ func (b *natsBackend) observeCorrupt(cluster types.ClusterID, streamSeq uint64, 
 		stream.IncReplayTermFailed(cluster)
 		attrs = append(attrs, "termError", termErr.Error())
 	}
-	b.config.Logger.Error("corrupt replay message terminated", attrs...)
+	b.config.Logger.Error("corrupt replay message could not be decoded", attrs...)
 }
 
-// termMessage terminates a message the worker gave up on and reports
-// whether the server accepted it. A refused Term is counted, because the
-// message may be delivered again.
+// termMessage sends a Term for a message the worker gave up on and reports
+// whether it was sent, the client call having returned nil; the server does not confirm it.
+// A Term that could not be sent is counted, because the message may be delivered again.
 func (b *natsBackend) termMessage(msg ReplayMessage, reason string) bool {
 	if err := msg.Term(); err != nil {
 		b.config.streamMetrics().IncReplayTermFailed(msg.Payload.TargetCluster)

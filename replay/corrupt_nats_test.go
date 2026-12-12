@@ -56,5 +56,5 @@ func TestNATSWorker_CorruptMessageIsCountedAndTerminated(t *testing.T) {
 	worker.Stop()
 	assert.EqualValues(t, 1, mc.GetReplayCorrupt(types.ClusterA), "the decode failure is counted once")
 	assert.Zero(t, executed.Load())
-	assert.Zero(t, mc.GetReplayTermFailed(types.ClusterA), "the server accepted the Term")
+	assert.Zero(t, mc.GetReplayTermFailed(types.ClusterA), "the Term was sent")
 }

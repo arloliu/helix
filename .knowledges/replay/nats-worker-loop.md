@@ -6,9 +6,9 @@ tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lea
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:90eed25e9a441e9d, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:8750a05a58b8bc72, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:580705c98c5ef79f, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:c3b4cd08ac6980a3, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:83fc127159f51322, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:8519afc70fc2607d, revision: 2075478}
   - {resource: replay/validation.go, digest: sha256:0dceffa4ce6be338, revision: 2075478}
 ---
 

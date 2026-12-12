@@ -625,9 +625,8 @@ func (s *streamCounter) IncReplayCorrupt(types.ClusterID)    { s.corrupt.Add(1) 
 func (s *streamCounter) IncReplayTermFailed(types.ClusterID) { s.termFailed.Add(1) }
 func (s *streamCounter) AddReplayEvicted(n int)              { s.evicted.Add(int32(n)) }
 
-// Under the bounded policy the last permitted delivery is a loss whether
-// or not the server accepts the Term, so the drop is recorded and the
-// refused Term is counted.
+// Under the bounded policy the last permitted delivery is a loss whether or not the Term is sent,
+// so the drop is recorded and the Term that could not be sent is counted.
 func TestNATSBackend_ProcessMessages_TermFailureOnLastDeliveryStillReportsDrop(t *testing.T) {
 	logger := &recordingWorkerLogger{}
 	sc := &streamCounter{}
@@ -656,11 +655,11 @@ func TestNATSBackend_ProcessMessages_TermFailureOnLastDeliveryStillReportsDrop(t
 
 	assert.Equal(t, int32(1), dropped.Load(), "the server will not deliver the message again, so it is lost")
 	assert.Equal(t, int32(1), sc.termFailed.Load())
-	assert.Equal(t, int32(2), logger.errorCount.Load(), "the refused Term and the drop are both logged")
+	assert.Equal(t, int32(2), logger.errorCount.Load(), "the unsent Term and the drop are both logged")
 }
 
-// Under the retained policy a refused Term brings the message back, so
-// only the refusal is counted and no drop is recorded.
+// Under the retained policy a Term that could not be sent brings the message back,
+// so only the failure is counted and no drop is recorded.
 func TestNATSBackend_SettleRetained_TermFailureRecordsNoDrop(t *testing.T) {
 	sc := &streamCounter{}
 	cfg := newTestNATSBackendConfig()
@@ -702,12 +701,12 @@ func TestNATSReplayer_HandleCorrupt_ReportsToTheObserverAndTheCallback(t *testin
 	assert.Equal(t, uint64(42), gotSeq)
 	assert.Equal(t, decodeErr, gotDecodeErr)
 	assert.NoError(t, gotTermErr)
-	assert.Equal(t, decodeErr, callbackErr, "an accepted Term leaves the decode error alone")
+	assert.Equal(t, decodeErr, callbackErr, "a sent Term leaves the decode error alone")
 
-	n.handleCorrupt(types.ClusterA, 43, &fakeMsg{termErr: errors.New("term refused")}, decodeErr)
-	assert.Error(t, gotTermErr, "the refused Term reaches the observer")
+	n.handleCorrupt(types.ClusterA, 43, &fakeMsg{termErr: errors.New("term not sent")}, decodeErr)
+	assert.Error(t, gotTermErr, "the Term error reaches the observer")
 	assert.ErrorIs(t, callbackErr, decodeErr)
-	assert.Contains(t, callbackErr.Error(), "term refused", "and the callback sees both errors")
+	assert.Contains(t, callbackErr.Error(), "term not sent", "and the callback sees both errors")
 }
 
 // Building a worker installs it as the replayer's decode observer, so a
@@ -719,9 +718,34 @@ func TestNATSWorker_ConstructionInstallsTheCorruptObserver(t *testing.T) {
 	cfg.Metrics = sc
 	_ = newNATSWorkerWithConfig(cfg, n, func(context.Context, types.ReplayPayload) error { return nil }, nil)
 
-	n.handleCorrupt(types.ClusterA, 1, &fakeMsg{termErr: errors.New("term refused")}, errors.New("bad bytes"))
+	n.handleCorrupt(types.ClusterA, 1, &fakeMsg{termErr: errors.New("term not sent")}, errors.New("bad bytes"))
 	assert.Equal(t, int32(1), sc.corrupt.Load())
 	assert.Equal(t, int32(1), sc.termFailed.Load())
+}
+
+// TestNATSWorker_CorruptDeliveryWhoseTermFailsIsReportedPerDelivery shows
+// that a delivery that does not decode is counted and reported whether or not its Term could be sent,
+// so a message that comes back is counted and reported again.
+func TestNATSWorker_CorruptDeliveryWhoseTermFailsIsReportedPerDelivery(t *testing.T) {
+	var callbacks int
+	n := &NATSReplayer{config: NATSReplayerConfig{OnCorruptMessage: func(error) { callbacks++ }}}
+	sc := &streamCounter{}
+	cfg := newTestNATSBackendConfig()
+	cfg.Metrics = sc
+	_ = newNATSWorkerWithConfig(cfg, n, func(context.Context, types.ReplayPayload) error { return nil }, nil)
+	deliver := func() {
+		n.handleCorrupt(types.ClusterA, 9, &fakeMsg{termErr: errors.New("term not sent")}, errors.New("bad bytes"))
+	}
+
+	deliver()
+	assert.Equal(t, int32(1), sc.corrupt.Load(), "the delivery is counted")
+	assert.Equal(t, 1, callbacks, "and reported")
+	assert.Equal(t, int32(1), sc.termFailed.Load(), "and so is the Term that could not be sent")
+
+	deliver()
+	assert.Equal(t, int32(2), sc.corrupt.Load(), "delivered again, the message is counted again")
+	assert.Equal(t, 2, callbacks, "and reported again")
+	assert.Equal(t, int32(2), sc.termFailed.Load())
 }
 
 var errAckFailed = errors.New("ack failed")

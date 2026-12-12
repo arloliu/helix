@@ -296,7 +296,7 @@ fits what you need:
 | `helix.WithOnClusterEvent` | Alerting/paging across all 16 event kinds in one place. |
 | `helix.WithOnReplayDropped` | Access to the full dropped `types.ReplayPayload` (query, args, target cluster) — not just the fact that a drop happened. It covers **both** replay paths: it fires alongside `EventReplayDropped` for a primary-path drop and alongside `EventMirrorReplayDropped` for a mirror-path drop. Nothing in the callback signature tells the two apart — mirror payloads carry a fixed conventional `TargetCluster`, so a handler that re-drives dropped payloads against the primary clusters would also re-drive mirror-destined ones. |
 | `mirror.WithOnError` | Full control over mirror write failures. Supplying this option **replaces** Helix's internal mirror error handler entirely — and with it, `EventMirrorReplayDropped` stops firing, because that event is emitted by the internal handler you just replaced. This is existing "caller options win" behavior, not a special case for events. |
-| `replay.WithOnDrop` | Worker-side permanent drops (a replay exhausted its retry budget), a different failure mode from enqueue-time drops. |
+| `replay.WithOnDrop` | Drops the worker reports (a replay exhausted its retry budget), a different failure mode from enqueue-time drops. |
 | A `types.MetricsCollector` (e.g. `contrib/metrics/vm`) | Rates, current state, and dashboards — every kind has a metric counterpart. See [Events and Metrics](#events-and-metrics). |
 
 ---
@@ -330,8 +330,8 @@ inside the handler.
 
 **`replay_dropped` and `{prefix}_replay_dropped_total` do not agree.** The
 event fires only for an enqueue-time drop in the client. The metric is
-incremented there *and* by the replay workers when a payload exhausts its
-retry budget — a worker-side permanent drop, which emits no cluster event.
+incremented there *and* by the replay workers for each drop they report
+when a payload exhausts its retry budget, which emits no cluster event.
 An operator comparing the two will find the counter higher, and the gap is not
 evidence that events were dropped. To observe worker-side drops, register
 `replay.WithOnDrop`.

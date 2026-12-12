@@ -114,10 +114,11 @@ type NATSReplayerConfig struct {
 	// Default: 5
 	MaxDeliver int
 
-	// OnCorruptMessage is called when a message cannot be decoded and is
-	// permanently terminated from the queue. Use it for alerting or metrics.
-	// Unlike MaxDeliver exhaustion, corrupt messages are terminated immediately
-	// on the first decode attempt — retrying would never succeed.
+	// OnCorruptMessage is called for each delivery that cannot be decoded,
+	// after the replayer has sent a Term for it or failed to,
+	// so it can run more than once for one message (see [WithOnCorruptMessage]).
+	// Use it for alerting or metrics.
+	// Unlike MaxDeliver exhaustion, the Term is sent on the first decode failure — retrying would never succeed.
 	OnCorruptMessage func(err error)
 }
 
@@ -164,8 +165,9 @@ type NATSReplayer struct {
 	// corrupt is the worker's observer of messages terminated at decode,
 	// installed when the worker is built; the last worker built wins.
 	corrupt atomic.Pointer[corruptObserver]
-	// settled counts the acknowledgements and terminations the server
-	// accepted; the worker's eviction watch swaps it to zero once a poll.
+	// settled counts the acknowledgements and Terms that were sent, the client call having returned nil;
+	// the server does not confirm them.
+	// The worker's eviction watch swaps it to zero once a poll.
 	settled atomic.Uint64
 
 	// redeliveryBackoff is set when a worker running RetryWhileRetained is built.
@@ -438,11 +440,14 @@ func WithMaxDeliver(n int) NATSReplayerOption {
 	}
 }
 
-// WithOnCorruptMessage sets a callback invoked when a message cannot be decoded
-// and is permanently terminated from the queue.
+// WithOnCorruptMessage sets a callback invoked for each delivery that cannot be decoded.
 //
-// Corrupt messages are terminated immediately on the first decode failure —
+// The replayer sends a Term for such a message on the first decode failure —
 // retrying would never succeed since the payload bytes are irrecoverably malformed.
+// The callback runs whether or not the Term could be sent.
+// A Term that could not be sent, or that never reaches the server, leaves the message in the stream.
+// The server delivers it again while the consumer's delivery limit allows another delivery,
+// so the callback can run more than once for one message.
 //
 // The callback runs on the goroutine that fetched the message:
 // a worker goroutine when a [Worker] fetches it, the caller's own on a manual Dequeue.
@@ -1460,8 +1465,11 @@ type ReplayMessage struct {
 
 // Ack acknowledges successful processing of the message.
 //
+// It returns once the acknowledgement is handed to the client's publish path, which may buffer it.
+// The server does not confirm it, so a nil error does not show that the server applied it.
+//
 // Returns:
-//   - error: Error if acknowledgment fails
+//   - error: Error if the acknowledgement could not be sent
 func (m *ReplayMessage) Ack() error {
 	if m.ackFunc != nil {
 		return m.ackFunc()
@@ -1511,14 +1519,18 @@ func (m *ReplayMessage) InProgress() error {
 	return nil
 }
 
-// Term terminates the message, preventing any further redelivery.
+// Term asks the server to stop delivering the message.
 //
 // Use this when you want to permanently stop processing a message,
 // regardless of remaining delivery attempts. This is called automatically
 // when MaxDeliver is reached and the message execution fails.
 //
+// It returns once the request is handed to the client's publish path, which may buffer it.
+// The server does not confirm it: a request that never arrives leaves the message in the stream,
+// to be delivered again if the consumer's delivery limit allows another delivery.
+//
 // Returns:
-//   - error: Error if termination fails
+//   - error: Error if the request could not be sent
 func (m *ReplayMessage) Term() error {
 	if m.termFunc != nil {
 		return m.termFunc()
@@ -1584,13 +1596,14 @@ func msgsToInt(msgs uint64) (int, error) {
 	return int(msgs), nil
 }
 
-// handleCorrupt terminates a message that cannot be decoded and invokes the
+// handleCorrupt sends a Term for a message that cannot be decoded and invokes the
 // OnCorruptMessage callback if configured.
 //
-// Corrupt messages are terminated immediately rather than Nak'd: since the
-// payload bytes are irrecoverably malformed, no number of redeliveries would
-// allow the message to be processed successfully. Calling Term() removes the
-// message from the queue without waiting for MaxDeliver exhaustion.
+// Corrupt messages are terminated immediately rather than Nak'd:
+// since the payload bytes are irrecoverably malformed,
+// no number of redeliveries would allow the message to be processed successfully.
+// Calling Term() asks the server to remove the message from the queue without waiting for MaxDeliver exhaustion.
+// The observer and the callback run whether or not the Term could be sent.
 func (n *NATSReplayer) handleCorrupt(cluster types.ClusterID, streamSeq uint64, msg jetstream.Msg, err error) {
 	termErr := n.settling(msg.Term)()
 	if observe := n.corrupt.Load(); observe != nil {
@@ -1604,8 +1617,8 @@ func (n *NATSReplayer) handleCorrupt(cluster types.ClusterID, streamSeq uint64, 
 	}
 }
 
-// settling wraps an acknowledgement or termination so an accepted one is
-// counted as a settlement for the eviction watch.
+// settling wraps an acknowledgement or a Term so one that was sent, the call having returned nil,
+// is counted as a settlement for the eviction watch, whether or not it reaches the server.
 func (n *NATSReplayer) settling(settle func() error) func() error {
 	return func() error {
 		err := settle()
@@ -1617,9 +1630,8 @@ func (n *NATSReplayer) settling(settle func() error) func() error {
 	}
 }
 
-// corruptObserver receives a message terminated at decode: the consumer's
-// cluster, the stream sequence, the decode error, and the Term error if
-// the server refused the termination.
+// corruptObserver receives a delivery that failed to decode:
+// the consumer's cluster, the stream sequence, the decode error, and the Term error if the Term could not be sent.
 type corruptObserver func(cluster types.ClusterID, streamSeq uint64, decodeErr, termErr error)
 
 // setCorruptObserver installs the worker's observer; a later worker

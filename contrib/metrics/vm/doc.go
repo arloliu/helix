@@ -80,8 +80,8 @@
 //   - {prefix}_replay_success_total{cluster} - Counter of successful replays
 //   - {prefix}_replay_errors_total{cluster} - Counter of failed replays
 //   - {prefix}_replay_dropped_total{cluster} - Counter of payloads that could
-//     not be enqueued by the client, plus payloads permanently dropped by a
-//     replay worker after exhausting its retry budget
+//     not be enqueued by the client, plus the drops a replay worker reports
+//     for payloads it gave up on; a NATS worker can report one message more than once
 //   - {prefix}_replay_queue_depth{cluster} - Gauge of payloads not yet
 //     replayed, published by the bundled workers: slots held per cluster
 //     for the memory backend, undelivered plus unacknowledged messages per
@@ -93,17 +93,18 @@
 //     payload most recently taken for execution, measured from its write
 //     timestamp; 0 when nothing is pending
 //   - {prefix}_replay_worker_dropped_total{cluster,reason} - Counter of
-//     payloads a worker gave up on, by reason (max_attempts,
+//     the drops a worker reports, by reason (max_attempts,
 //     retry_pool_saturated, shutdown, dead_letter, retry_window_expired);
 //     unlike replay_dropped_total it never counts enqueue failures
 //
 // Replay stream (optional types.ReplayStreamMetrics, NATS worker only):
-//   - {prefix}_replay_corrupt_total{cluster} - Counter of messages
-//     terminated because they did not decode
-//   - {prefix}_replay_term_failed_total{cluster} - Counter of terminations
-//     the server refused
-//   - {prefix}_replay_evicted_total - Counter of messages the stream removed
-//     without this process's acknowledgement (the worker's eviction watch)
+//   - {prefix}_replay_corrupt_total{cluster} - Counter of deliveries
+//     that did not decode
+//   - {prefix}_replay_term_failed_total{cluster} - Counter of Terms
+//     the worker could not send; a Term lost after it was sent is not counted
+//   - {prefix}_replay_evicted_total - Estimate of the messages the stream removed
+//     without this process's acknowledgement (the worker's eviction watch),
+//     which can be high or low
 //
 // Replay consumer (optional types.ReplayConsumerMetrics, NATS worker only):
 //   - {prefix}_replay_consumer_ack_pending{cluster,priority} - Gauge of messages

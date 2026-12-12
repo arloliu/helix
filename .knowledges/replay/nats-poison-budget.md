@@ -6,8 +6,8 @@ tags: [replay, nats, worker, retained, poison-budget, dead-letter, depth-read, e
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:90eed25e9a441e9d, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:8750a05a58b8bc72, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:c3b4cd08ac6980a3, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:83fc127159f51322, revision: 2075478}
   - {resource: replay/eviction_watch.go, digest: sha256:2cc2d58c05702593, revision: 2075478}
 ---
 
@@ -63,6 +63,10 @@ A stream deleted and created again, or restored, reuses sequences, and the map c
 - A stream deleted and created again before that later release: a new message at the same sequence starts from the leftover count.
   More generally, a recreated or restored stream lets a new message inherit an old count,
   and a depth read of the old stream applied after the new one holds messages can release a live count.
+- A `Term` whose client call returned nil but that never reached the server:
+  the entry is already gone, so the redelivery starts a new count,
+  and at its end the worker sends another `Term` and reports a second drop.
+  The client does not confirm a `Term`, so nothing in the worker can tell this from a `Term` the server applied.
 - An entry above the first sequence whose message another process settled stays until the first sequence passes it;
   under `WithMaxAge(0)` that can be never.
 

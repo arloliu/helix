@@ -640,7 +640,8 @@ unless the consumers are deleted before the workers start again
 
 Every failed attempt consumes one unit of a fixed budget:
 `WithMaxAttempts` on the memory worker, `WithMaxDeliver` on the NATS replayer.
-When the budget is spent the payload is dropped through `OnDrop`.
+When the budget is spent the worker gives the payload up and reports the drop through `OnDrop`,
+with the meaning [Drop reasons](#drop-reasons) gives it.
 Select it with `replay.WithRetryPolicy(replay.RetryBounded)`.
 
 This is a short retry buffer, not an outage backlog.
@@ -831,11 +832,31 @@ so its own loop stops running first attempts against it rather than working thro
 
 ### Drop reasons
 
-`OnDrop` fires once per payload the worker itself drops.
-It cannot see a NATS message the stream evicts on its own (`MaxAge`
-expiry, or `DiscardOld` under a stream limit); the opt-in eviction watch
-described below reports those, or watch them through JetStream's stream
-and consumer metrics.
+`OnDrop` runs for each drop the worker reports, when it gives up on a payload it holds.
+The memory worker reports each payload once, and the payload is gone.
+On the NATS worker a report is a notification, not a record:
+
+- The worker sends a `Term` for the message, or tries to, before it reports the drop.
+  A `Term`, like an acknowledgement, is sent once the client call returns nil:
+  it is handed to the client's publish path, which may buffer it, and the server does not confirm it.
+- Under `RetryWhileRetained` a `Term` that never reaches the server brings the message back.
+  It then starts a new dead-letter count, so it can be reported a second time,
+  and it can also succeed after it was reported.
+  Under `RetryBounded` such a message stays in the stream undelivered until the stream's limits remove it.
+- A drop can go unreported:
+  when the process stops between the `Term` and the callback,
+  and under `RetryWhileRetained` when the stream removed the message while the worker was executing it,
+  which starts its dead-letter count again
+  (see [Recreating or restoring the replay stream](#recreating-or-restoring-the-replay-stream)).
+  Under `RetryBounded` a message is also given up without a report
+  when the last delivery the server permits ends without an attempt,
+  for example because the process ended while it held the message.
+
+The drop counters below count reports, so they can count one message twice.
+
+The stream evicting a NATS message on its own (`MaxAge` expiry, or `DiscardOld` under a stream limit) calls no `OnDrop`;
+the opt-in eviction watch described below reports those, or watch them through JetStream's stream and consumer metrics.
+A delivery of such a message that the worker already holds is settled like any other and can still be reported.
 The reason appears in the worker log and, on collectors implementing
 `types.ReplayBacklogMetrics`, as the `reason` label of
 `{prefix}_replay_worker_dropped_total{cluster,reason}`:
@@ -851,18 +872,23 @@ The reason appears in the worker log and, on collectors implementing
 Three NATS losses are not drops of a payload the worker held and appear on
 collectors implementing `types.ReplayStreamMetrics` instead:
 
-- `{prefix}_replay_corrupt_total{cluster}`: a fetched message did not decode
-  (bad bytes, an unknown target cluster, undecodable arguments) and was
-  terminated at once; the worker logs it at `Error` with the stream sequence
-  and the replayer's `WithOnCorruptMessage` callback still runs.
+- `{prefix}_replay_corrupt_total{cluster}`: a delivery did not decode
+  (bad bytes, an unknown target cluster, undecodable arguments);
+  the replayer sends a `Term` for it at once, and whether or not the `Term` could be sent,
+  the worker logs it at `Error` with the stream sequence
+  and the replayer's `WithOnCorruptMessage` callback runs.
+  It counts deliveries: a message whose `Term` does not take effect is delivered again
+  while the consumer's delivery limit allows it, and is then counted, logged and reported again.
+  A delivery that does not decode is never reported through `OnDrop`, on its last permitted delivery included.
   `cluster` is the consumer's cluster, known even when the payload is not.
   A message that declares more than 65535 batch statements is counted and terminated here too;
   its error is msgp's bare "configured reader limit exceeded", which does not name the field.
-- `{prefix}_replay_term_failed_total{cluster}`: the server refused a `Term`.
-  Under `RetryBounded` a refused `Term` on the last permitted delivery is
-  still recorded as a `max_attempts` drop, because the server will not
-  deliver the message again either way; under `RetryWhileRetained` the
-  message comes back and is settled again, so only the refusal is counted.
+- `{prefix}_replay_term_failed_total{cluster}`: a `Term` could not be sent, the client call returned an error.
+  A `Term` that was sent and never reached the server is not counted.
+  Under `RetryBounded`, after an execution that failed on the last permitted delivery,
+  a `Term` that could not be sent is still recorded as a `max_attempts` drop,
+  because the server will not deliver the message again either way;
+  under `RetryWhileRetained` the message comes back and is settled again, so only the failure is counted.
 - `{prefix}_replay_evicted_total`, with a `replay_evicted` cluster event and
   a `Warn` line: messages the stream removed without this process
   acknowledging them.
@@ -870,8 +896,8 @@ collectors implementing `types.ReplayStreamMetrics` instead:
   The watch polls the stream state once a second and subtracts the worker's
   own acknowledgements and terminations from the messages that left the
   stream, so a purge, whole or partial, is reported like an expiry.
-  The count is best effort; the option's documentation states the
-  assumptions (one worker process per stream, asynchronous acknowledgements).
+  The count is best effort and can be low as well as high;
+  the option's documentation states the assumptions (one worker process per stream, asynchronous acknowledgements).
 
 ### Comparing Memory and NATS
 
@@ -935,7 +961,7 @@ client-side timestamp, so storing one of them is correct.
 | `WithMaxRequestBatch(n)` | 100 | Max batch size per pull request. `Dequeue`, `DequeueByPriority` and a worker's fetches ask for at most this many messages. Set the same value in every process that shares the stream, see below |
 | `WithAckWait(d)` | 30s | Time before an unacknowledged message is redelivered. A worker keeps what it has fetched marked in progress, so this need not cover the time a batch takes; 2s or more is recommended for a worker. Set the same value in every process that shares the stream, see below |
 | `WithMaxDeliver(n)` | 5 | Max delivery attempts before a message is dropped under `RetryBounded`. A `RetryWhileRetained` worker makes the replayer write its consumers with unlimited deliveries instead; until one is built on the replayer, the value is the limit of every consumer it writes. Set the same value in every process that shares the stream, see below |
-| `WithOnCorruptMessage(fn)` | nil | Callback invoked with the decode error when a message that cannot be decoded is terminated. A worker calls it inside the fetch, before the batch is handed over, so a callback that blocks delays the whole batch and can let its messages be redelivered |
+| `WithOnCorruptMessage(fn)` | nil | Callback invoked with the decode error for each delivery that cannot be decoded, after the replayer has sent a `Term` for it or failed to; it can run more than once for one message. A worker calls it inside the fetch, before the batch is handed over, so a callback that blocks delays the whole batch and can let its messages be redelivered |
 
 Every process that shares a stream must set the same `WithMaxRequestBatch`.
 The server enforces the limit stored on the shared consumers, which another process may have written,
@@ -992,7 +1018,7 @@ so for those `AckWait` must exceed the time the caller takes to settle a message
 | `WithWorkerClusterNames(n)` | A/B | Custom cluster display names |
 | `WithOnSuccess(fn)` | nil | Callback on successful replay |
 | `WithOnError(fn)` | nil | Callback on failed replay (fires per attempt) |
-| `WithOnDrop(fn)` | nil | Callback when a payload is permanently dropped, see [Drop reasons](#drop-reasons) |
+| `WithOnDrop(fn)` | nil | Callback for each drop the worker reports; on NATS it can repeat for one message or be missing, see [Drop reasons](#drop-reasons) |
 | `WithClusterGate(fn)` | nil | Hold replay back for a cluster while `fn` returns false, see [Hold Replay Back per Cluster](#9-hold-replay-back-per-cluster) |
 | `WithEvictionWatch()` | off | **NATS only.** Poll the stream state and report messages removed without this process's acknowledgement, see [Drop reasons](#drop-reasons) |
 
@@ -1211,7 +1237,7 @@ In either mode, `MaxAge` still bounds replay durability by time.
 
 ### 7. Handle Poison Messages
 
-Both backends bound poison messages and surface terminal failures via the
+Both backends bound poison messages and report the payloads they give up on via the
 `OnDrop` callback.
 Under `RetryBounded` every failed attempt counts, against
 `WithMaxDeliver` on the NATS replayer config or `WithMaxAttempts` on the
@@ -1221,7 +1247,10 @@ Under `RetryWhileRetained` only attempts the classifier marks
 so an unreachable cluster never burns the budget.
 See [Retry Policies](#retry-policies).
 
-Wire `OnDrop` to a dead-letter store and alerting on either backend:
+Wire `OnDrop` to a dead-letter store and alerting on either backend.
+The callback is a notification, not a record (see [Drop reasons](#drop-reasons)):
+make the insert idempotent on the payload,
+and do not treat the store as a complete record of the payloads the worker gave up on.
 
 ```go
 replay.NewNATSWorker(replayer, executeFunc,
