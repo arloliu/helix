@@ -1182,7 +1182,7 @@ func newNATSWorkerWithConfig(
 				"recommended", recommendedWorkerAckWait.String(),
 			)
 		}
-		// A worker Start will refuse must not change the replayer another worker or caller may be using.
+		// A worker that Start will refuse must not change a replayer that another worker or caller may be using.
 		if startupErr == nil {
 			replayer.setCorruptObserver(backend.observeCorrupt)
 			if config.RetryPolicy == RetryWhileRetained {

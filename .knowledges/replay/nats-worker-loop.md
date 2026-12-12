@@ -6,10 +6,10 @@ tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lea
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:adc143cbcd1024a8, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:2021416b81f1b9be, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:d265056b87723f61, revision: 2075478}
-  - {resource: replay/validation.go, digest: sha256:daa1029e1cdce1f1, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:d2c95468d96a08a9, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:41ec7ff618bdbff5, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:14af04f5b6dd75c2, revision: 2075478}
+  - {resource: replay/validation.go, digest: sha256:c2a3d39c03779e34, revision: 2075478}
 ---
 
 # What it does
@@ -74,6 +74,9 @@ It is not read back from the consumer, so a limit another process wrote to the s
 A limit of zero lowers nothing.
 `NewNATSReplayer` refuses zero, so that arm is reached only by a replayer built as a struct literal,
 which is how the tests build a replayer around fake consumers.
+Such a replayer has no stream unless the test gives it a fake one,
+and the exported dequeue methods and both worker constructors refuse a replayer without a stream,
+so a test that goes through them sets one.
 
 The worker's `BatchSize` is never rewritten.
 `validateNATSBatchSize` asks `cappedBatch` at construction whether the batch size would be lowered:
@@ -83,6 +86,10 @@ because the cap already gives it a usable request size.
 The warning is not part of the worker's startup error, so `Start` succeeds.
 Both constructors check the configuration after the options have been applied to the defaults,
 so the default batch size of 100 is checked like any other.
+Both also refuse a replayer with no stream, one `NewNATSReplayer` did not build:
+`NewNATSWorkerChecked` with an option error on `replayer` from `validateNATSReplayerBuilt`,
+`NewNATSWorker` with `errNATSReplayerNotInitialized` joined into the error `Start` returns.
+The worker's `pull` does not check the stream itself, so this is what keeps a worker from fetching through a nil one.
 
 **The lease.**
 The backend holds one `natsLease` per cluster, created by the worker constructor.

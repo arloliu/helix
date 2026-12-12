@@ -6,9 +6,9 @@ tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, 
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:2021416b81f1b9be, revision: 2075478}
-  - {resource: replay/nats_worker.go, digest: sha256:adc143cbcd1024a8, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:d265056b87723f61, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:41ec7ff618bdbff5, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:d2c95468d96a08a9, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:14af04f5b6dd75c2, revision: 2075478}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:8613348a58915b6e, revision: 2075478}
 ---
 
@@ -61,8 +61,12 @@ a delivery outstanding across the write stays pending, is not delivered a second
 and is settled by the acknowledgement of that first delivery.
 
 **The retained-delivery hook.**
-`newNATSWorkerWithConfig` calls `enableRetainedDelivery` when it builds a `RetryWhileRetained` worker on a replayer,
+`newNATSWorkerWithConfig` calls `enableRetainedDelivery` when it builds a `RetryWhileRetained` worker on a replayer
+with no error kept for `Start`,
 whether or not the worker is ever started.
+A `NewNATSWorker` that keeps an error for `Start` calls neither it nor `setCorruptObserver`,
+so it leaves the schedule, the observer and the cache as they were;
+`NewNATSWorkerChecked` returns its error before it builds anything.
 The schedule it passes comes from `redeliverySchedule`:
 the replayer's `AckWait`, doubled up to the worker's `MaxRetryDelay`.
 Under the write lock the hook stores the schedule and empties the cache.
@@ -166,7 +170,13 @@ and the map goes with the goroutine, so the next worker starts with none.
 The closed flag is an atomic value outside it.
 `Close` takes the write lock, sets the flag and sets the cache to nil.
 `Enqueue`, `Pending` and `PendingByCluster` read the flag and never take `mu`.
-`Dequeue` and `dequeueWithWait` read it without the lock as well, and then go through `getOrCreateConsumer`.
+`Dequeue` and `DequeueByPriority` read it in `checkDequeue`, and `dequeueWithWait` reads it again, without the lock as well,
+and then go through `getOrCreateConsumer`.
+After the flag, `Enqueue` and `checkDequeue` refuse a replayer with no stream, one `NewNATSReplayer` did not build,
+and `checkDequeue` then a batch size below 1,
+so neither case reaches the cache or creates a consumer.
+The worker's fetch calls `dequeueWithWait` directly and makes neither check;
+the worker constructors refuse such a replayer instead.
 
 So a creation in flight holds back every fetch of either cluster, since the cached lookup takes the read lock,
 and with them `Close`, `invalidateConsumer` and `enableRetainedDelivery`,
@@ -255,7 +265,8 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
   `types/replay_consumer_metrics.go` → `ReplayConsumerMetrics`
 - at-limit log: `replay/nats_worker.go` → `(*natsBackend).reportPendingLimit`, `atPendingLimit`, `(*natsBackend).checkConsumers`, `(*natsBackend).housekeep`,
   `consumerAtPendingLimitLog`, `consumerOffPendingLimitLog`, `pendingLimitSettings`
-- callers: `replay/nats.go` → `(*NATSReplayer).Dequeue`, `(*NATSReplayer).dequeueWithWait`
+- callers: `replay/nats.go` → `(*NATSReplayer).Dequeue`, `(*NATSReplayer).DequeueByPriority`, `(*NATSReplayer).checkDequeue`,
+  `(*NATSReplayer).dequeueWithWait`
 - drop of one handle: `replay/nats.go` → `(*NATSReplayer).invalidateConsumer`, `(*NATSReplayer).fetchReplayMessages`,
   `isConsumerGoneErr`
 - close: `replay/nats.go` → `(*NATSReplayer).Close`

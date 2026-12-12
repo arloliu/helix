@@ -175,3 +175,11 @@
 * **Update**: [NATS worker loop](/replay/nats-worker-loop.md) records that the depth read is the only reset of the oldest-age gauge,
   at a depth of zero, where the fetch loop reset it on every empty fetch and gated pass;
   the gauge now has two writers, and it holds its last value while nothing is taken.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) records that a `NewNATSWorker` that keeps an error for `Start`
+  installs neither the redelivery schedule nor the corrupt-message observer,
+  and that `Enqueue` and the exported dequeue methods refuse a replayer with no stream after the closed flag,
+  the dequeue methods then a batch below 1, before the cache is read.
+  [NATS worker loop](/replay/nats-worker-loop.md) adds that both worker constructors refuse a replayer with no stream
+  and that a test replayer built as a struct literal needs a fake stream to go through them or the exported dequeue methods.
+  Every other entry that cites `replay/nats.go`, `replay/nats_worker.go`, `replay/worker.go` or `replay/validation.go` refreshes that digest only;
+  the edits are those checks and the guard on `Worker.SetClusterNames`, which those entries do not describe.
