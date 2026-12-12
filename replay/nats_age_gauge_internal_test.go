@@ -177,11 +177,11 @@ func TestNATSWorker_AgeGaugeIsHeldWhileTheGateIsClosed(t *testing.T) {
 		WithClusterGate(func(types.ClusterID) bool { return gateOpen.Load() }),
 		WithPollInterval(10*time.Millisecond),
 	)
+	stopOnCleanup(t, w)
 	require.NoError(t, w.Start())
 	select {
 	case <-attempted:
 	case <-time.After(10 * time.Second):
-		w.Stop()
 		t.Fatal("the first attempt did not run")
 	}
 
