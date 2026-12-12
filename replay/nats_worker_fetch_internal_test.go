@@ -162,6 +162,7 @@ func TestNewNATSWorkerChecked_BatchSizeAgainstRequestLimit(t *testing.T) {
 	limited := func(limit int) *NATSReplayer {
 		replayer := newReplayerWithFakeConsumers(nil)
 		replayer.config.MaxRequestBatch = limit
+		replayer.stream = &infoStream{} // never read: no worker is started
 
 		return replayer
 	}

@@ -103,6 +103,51 @@ func TestNATSReplayer_ZeroValueAccessorsAndCloseAreSafe(t *testing.T) {
 	require.NoError(t, withoutPanic(r.Close), "a second Close is safe as well")
 }
 
+// TestNewNATSWorkerChecked_RefusesAReplayerNotBuiltByNewNATSReplayer pins that the checked constructor
+// returns an option error for such a replayer under either retry policy, and leaves it as it was.
+func TestNewNATSWorkerChecked_RefusesAReplayerNotBuiltByNewNATSReplayer(t *testing.T) {
+	for name, policy := range bothRetryPolicies {
+		t.Run(name, func(t *testing.T) {
+			r := &NATSReplayer{}
+
+			worker, err := NewNATSWorkerChecked(r, succeed, WithRetryPolicy(policy))
+
+			require.ErrorContains(t, err, "helix: invalid option replay.NATSWorker.replayer: must be built by NewNATSReplayer")
+			require.True(t, types.IsOptionError(err))
+			require.Nil(t, worker)
+			require.Nil(t, r.redeliveryBackoff, "no redelivery schedule is installed")
+			require.Nil(t, r.corrupt.Load(), "no corrupt-message observer is installed")
+		})
+	}
+}
+
+// TestNewNATSWorker_StoresTheErrorForAReplayerNotBuiltByNewNATSReplayer pins that the legacy constructor
+// keeps the error for Start under either retry policy, that Start returns it without starting anything,
+// and that the replayer is left as it was.
+// A nil replayer keeps its own error and is not also reported as not built.
+func TestNewNATSWorker_StoresTheErrorForAReplayerNotBuiltByNewNATSReplayer(t *testing.T) {
+	for name, policy := range bothRetryPolicies {
+		t.Run(name, func(t *testing.T) {
+			r := &NATSReplayer{}
+
+			worker := NewNATSWorker(r, succeed, WithRetryPolicy(policy))
+			stopOnCleanup(t, worker)
+
+			// Checked before Start: a worker started on this replayer without the error would fail on its own goroutine.
+			require.ErrorIs(t, worker.startupErr, errNATSReplayerNotInitialized)
+			require.ErrorIs(t, worker.Start(), errNATSReplayerNotInitialized)
+			require.False(t, worker.IsRunning())
+			require.Nil(t, r.redeliveryBackoff, "no redelivery schedule is installed")
+			require.Nil(t, r.corrupt.Load(), "no corrupt-message observer is installed")
+		})
+	}
+	t.Run("a nil replayer", func(t *testing.T) {
+		worker := NewNATSWorker(nil, succeed)
+
+		require.EqualError(t, worker.startupErr, "helix: replay worker requires a non-nil replayer")
+	})
+}
+
 // TestNATSReplayer_DequeueRefusesABatchBelowOne pins that both dequeue methods refuse a batch below one
 // before they create a consumer: none is created on the server or cached, and no client subscription is left behind.
 func TestNATSReplayer_DequeueRefusesABatchBelowOne(t *testing.T) {
@@ -134,4 +179,49 @@ func TestNATSReplayer_DequeueRefusesABatchBelowOne(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestNewNATSWorker_AValidationErrorLeavesTheReplayerAsItWas pins that a legacy construction that stores an error for Start
+// installs neither the corrupt-message observer nor the redelivery schedule, and keeps the cached consumers.
+func TestNewNATSWorker_AValidationErrorLeavesTheReplayerAsItWas(t *testing.T) {
+	js := startNATSForTest(t)
+	for name, policy := range bothRetryPolicies {
+		t.Run(name, func(t *testing.T) {
+			stream := "validation-error-" + name
+			r := newTestReplayer(t, js, stream, stream)
+			_, err := r.DequeueByPriority(t.Context(), types.ClusterA, types.PriorityHigh, 1)
+			require.NoError(t, err)
+			cached := cachedConsumers(r)
+			require.NotEmpty(t, cached)
+
+			worker := NewNATSWorker(r, nil, WithRetryPolicy(policy))
+
+			require.Error(t, worker.startupErr)
+			require.Nil(t, r.redeliveryBackoff, "no redelivery schedule is installed")
+			require.Nil(t, r.corrupt.Load(), "no corrupt-message observer is installed")
+			require.Equal(t, cached, cachedConsumers(r), "the cached consumers are kept")
+		})
+	}
+}
+
+// TestNATSWorker_BothConstructorsOnTheSameInvalidOptions pins how the two constructors differ
+// on one set of invalid options:
+// the legacy one replaces each value with its default and stores no error,
+// the checked one returns every option error joined and no worker.
+func TestNATSWorker_BothConstructorsOnTheSameInvalidOptions(t *testing.T) {
+	js := startNATSForTest(t)
+	r := newTestReplayer(t, js, "invalid-options", "invalid-options")
+	opts := []WorkerOption{WithBatchSize(0), WithPollInterval(-time.Second)}
+	defaults := DefaultWorkerConfig()
+
+	legacy := NewNATSWorker(r, succeed, opts...)
+	require.NoError(t, legacy.startupErr)
+	require.Equal(t, defaults.BatchSize, legacy.config.BatchSize)
+	require.Equal(t, defaults.PollInterval, legacy.config.PollInterval)
+
+	checked, err := NewNATSWorkerChecked(r, succeed, opts...)
+	require.Nil(t, checked)
+	require.True(t, types.IsOptionError(err))
+	require.ErrorContains(t, err, "helix: invalid option replay.NATSWorker.WithBatchSize: must be > 0")
+	require.ErrorContains(t, err, "helix: invalid option replay.NATSWorker.WithPollInterval")
 }

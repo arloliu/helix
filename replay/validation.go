@@ -180,6 +180,17 @@ func validateNATSBatchSize(batchSize int, replayer *NATSReplayer) error {
 		fmt.Sprintf("must be <= %d, the replayer's WithMaxRequestBatch", replayer.config.MaxRequestBatch))
 }
 
+// validateNATSReplayerBuilt reports the option error for a replayer NewNATSReplayer did not build,
+// which a worker would otherwise find only on its own goroutine.
+// A nil replayer has its own error and is not reported here.
+func validateNATSReplayerBuilt(replayer *NATSReplayer) error {
+	if replayer == nil || replayer.stream != nil {
+		return nil
+	}
+
+	return newOptionError(natsWorkerComponent, "replayer", "must be built by NewNATSReplayer")
+}
+
 func isValidDiscardPolicy(policy jetstream.DiscardPolicy) bool {
 	return policy == jetstream.DiscardOld || policy == jetstream.DiscardNew
 }
