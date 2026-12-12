@@ -124,8 +124,8 @@ type WorkerConfig struct {
 	stream   types.ReplayStreamMetrics
 	consumer types.ReplayConsumerMetrics
 
-	// metricsExplicit is true when WithWorkerMetrics was called by the
-	// caller. Used by [Worker.MetricsConfigured] so a parent (e.g. the
+	// metricsExplicit is true once WithWorkerMetrics or SetMetrics has set a collector.
+	// Used by [Worker.MetricsConfigured] so a parent (e.g. the
 	// helix CQLClient) can detect "user did NOT pass WithWorkerMetrics"
 	// and inject its own MetricsCollector to keep client+worker
 	// instrumentation unified.
@@ -666,9 +666,11 @@ func (w *Worker) SetClusterNames(names types.ClusterNames) {
 	w.config.ClusterNames = names
 }
 
-// MetricsConfigured reports whether the worker's metrics collector was
-// explicitly set by the caller (via [WithWorkerMetrics]) at construction
-// time.
+// MetricsConfigured reports whether the worker has been given a metrics collector:
+// one passed to [WithWorkerMetrics] at construction,
+// or one that a [Worker.SetMetrics] call installed.
+// A nil collector passed to either does not count,
+// and neither does a SetMetrics call that changed nothing.
 //
 // The helix CQLClient uses this to detect a worker that has not been
 // given a metrics collector and inject its own (via [Worker.SetMetrics])
@@ -677,7 +679,7 @@ func (w *Worker) SetClusterNames(names types.ClusterNames) {
 // silently invisible because the worker is using its internal NopMetrics.
 //
 // Returns:
-//   - bool: true if WithWorkerMetrics was called at construction time
+//   - bool: true once WithWorkerMetrics or SetMetrics has set a collector
 func (w *Worker) MetricsConfigured() bool {
 	return w.config.metricsExplicit
 }
