@@ -6,7 +6,7 @@ tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lea
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:c3b4cd08ac6980a3, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:bf48408a79a45d07, revision: 2075478}
   - {resource: replay/nats.go, digest: sha256:83fc127159f51322, revision: 2075478}
   - {resource: replay/worker.go, digest: sha256:8519afc70fc2607d, revision: 2075478}
   - {resource: replay/validation.go, digest: sha256:0dceffa4ce6be338, revision: 2075478}
@@ -142,8 +142,9 @@ the same read then releases the dead-letter counts below the stream's first sequ
 `checkConsumers` runs on the pass at start and then on the first pass that finds `consumerCheckInterval` elapsed on the clock
 since the check before it began;
 it reads the cluster's two consumers, each under five seconds, reports what it read to the consumer gauges,
-and logs the settings that differ from this process's own
-([NATS consumers](/replay/nats-consumers.md) says which consumers it compares).
+logs the settings that differ from this process's own, and logs a consumer that comes to or leaves its pending limit
+([NATS consumers](/replay/nats-consumers.md) says which consumers it compares, and where the at-limit state lives:
+a map `housekeep` keeps beside the time the next check is due).
 The clock is `time.Now`, or the `now` test seam, and is read after the depth read.
 A pass that runs a check keeps the cluster's next depth read waiting for those two reads.
 The fetch loop reads no depth itself.

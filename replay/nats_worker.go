@@ -30,6 +30,17 @@ const (
 	consumerReadFailedLog     = "failed to read replay consumer"
 )
 
+// The log lines of a consumer observed at its pending limit with messages waiting, and no longer observed so.
+// docs/replay-system.md quotes both with their attributes.
+const (
+	consumerAtPendingLimitLog  = "replay consumer is at its pending limit with messages waiting"
+	consumerOffPendingLimitLog = "replay consumer is no longer observed at its pending limit with messages waiting"
+)
+
+// pendingLimitSettings names the settings that change how a consumer comes to be at its pending limit.
+// docs/replay-system.md, "Failing messages and the consumer's pending limit", says what each does and does not do.
+const pendingLimitSettings = "WithMaxAckPending, WithMaxRetryDelay, WithReplayClassifier, WithRetryPolicy"
+
 // natsLoop names a background loop that natsBackend.start runs beside its fetch loop.
 // The tick seam uses it to tell the loops of one cluster apart.
 type natsLoop int
@@ -401,12 +412,15 @@ func (b *natsBackend) housekeep(ctx context.Context, cluster types.ClusterID) {
 	// checkDue is when the next consumer check is due.
 	// It is zero before the first check, so the pass at start runs one.
 	var checkDue time.Time
+	// atLimit holds, per durable, whether the consumer check last logged it at its pending limit.
+	// It is this goroutine's alone, so it starts empty in each worker and goes with it.
+	atLimit := make(map[string]bool, len(workerPriorities))
 	for {
 		// A tick can be waiting when Stop arrives, and no pass starts after Stop.
 		if b.stopping() || ctx.Err() != nil {
 			return
 		}
-		checkDue = b.housekeepingPass(ctx, cluster, checkDue)
+		checkDue = b.housekeepingPass(ctx, cluster, checkDue, atLimit)
 
 		select {
 		case <-ctx.Done():
@@ -422,10 +436,11 @@ func (b *natsBackend) housekeep(ctx context.Context, cluster types.ClusterID) {
 // Its interval is measured on the clock and not counted in ticks,
 // because a pass slower than a tick drops the ticks in between.
 // The clock is read after the depth read, so an overdue check waits for that one read and for nothing else.
+// atLimit is handed to the consumer check, which keeps it.
 //
 // Returns:
 //   - time.Time: When the next consumer check is due
-func (b *natsBackend) housekeepingPass(ctx context.Context, cluster types.ClusterID, checkDue time.Time) time.Time {
+func (b *natsBackend) housekeepingPass(ctx context.Context, cluster types.ClusterID, checkDue time.Time, atLimit map[string]bool) time.Time {
 	// The depth gauge is read from the stream, not the consumers,
 	// so it is kept current while the cluster is gated too:
 	// the backlog it holds is what an operator watches while the gate is closed.
@@ -437,7 +452,7 @@ func (b *natsBackend) housekeepingPass(ctx context.Context, cluster types.Cluste
 	if started.Before(checkDue) {
 		return checkDue
 	}
-	b.checkConsumers(ctx, cluster)
+	b.checkConsumers(ctx, cluster, atLimit)
 
 	return started.Add(consumerCheckInterval)
 }
@@ -461,7 +476,9 @@ var workerPriorities = [...]types.PriorityLevel{types.PriorityHigh, types.Priori
 // it writes to no consumer, so a difference is logged again by every check until an operator removes it.
 // A read that fails is logged at Debug, and the consumer is read again by the next check.
 // checkConsumer says which consumers are compared.
-func (b *natsBackend) checkConsumers(ctx context.Context, cluster types.ClusterID) {
+// Every consumer it read, compared or not, goes to reportPendingLimit with atLimit;
+// one it did not read leaves its entry in atLimit as it was.
+func (b *natsBackend) checkConsumers(ctx context.Context, cluster types.ClusterID, atLimit map[string]bool) {
 	for _, priority := range workerPriorities {
 		name, filterSubject := b.replayer.workerConsumer(cluster, priority)
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -485,7 +502,54 @@ func (b *natsBackend) checkConsumers(ctx context.Context, cluster types.ClusterI
 				"found", setting.found,
 			)
 		}
+		if check.info != nil {
+			// The values the gauges were set from above.
+			b.reportPendingLimit(atLimit, cluster, priority, name,
+				check.info.NumAckPending, check.info.Config.MaxAckPending, undeliveredCount(check.info.NumPending))
+		}
 	}
+}
+
+// reportPendingLimit logs a change in whether one consumer is at its pending limit with messages waiting,
+// as atPendingLimit decides it.
+// It logs a Warn the first time a read finds the consumer so, and an Info the first time a later read does not,
+// and nothing for a read that finds what the read before it found.
+// atLimit holds, per durable name, whether the last line logged was the Warn.
+// A read finds the consumer as it was at that moment,
+// so a consumer that comes to its limit and leaves it between two reads is not logged.
+func (b *natsBackend) reportPendingLimit(atLimit map[string]bool, cluster types.ClusterID, priority types.PriorityLevel, name string,
+	pending, limit, undelivered int,
+) {
+	now := atPendingLimit(pending, limit, undelivered)
+	if now == atLimit[name] {
+		return
+	}
+	atLimit[name] = now
+
+	priorityName := "low"
+	if priority == types.PriorityHigh {
+		priorityName = "high"
+	}
+	attrs := []any{
+		"cluster", b.clusterName(cluster),
+		"priority", priorityName,
+		"pending", pending,
+		"limit", limit,
+		"undelivered", undelivered,
+	}
+	if now {
+		b.config.Logger.Warn(consumerAtPendingLimitLog, append(attrs, "settings", pendingLimitSettings)...)
+
+		return
+	}
+	b.config.Logger.Info(consumerOffPendingLimitLog, attrs...)
+}
+
+// atPendingLimit reports whether a consumer is at its pending limit with messages waiting:
+// its limit is positive, its pending count is at or over the limit, and its undelivered count is above zero.
+// The Godoc of types.ReplayConsumerMetrics states the same condition on the gauges.
+func atPendingLimit(pending, limit, undelivered int) bool {
+	return limit > 0 && pending >= limit && undelivered > 0
 }
 
 // reportConsumer brings the four gauges of one consumer in line with what a check found:

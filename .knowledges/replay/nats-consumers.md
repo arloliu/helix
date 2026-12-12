@@ -1,13 +1,13 @@
 ---
 type: Mechanic
 title: NATS consumers
-description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, which calls wait for a write, and what its lock and its closed flag each protect.
-tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, metrics, max-deliver, backoff, retained-delivery, lock, closed-flag, close, enqueue]
+description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, when a worker logs a consumer at its pending limit, which calls wait for a write, and what its lock and its closed flag each protect.
+tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, pending-limit-log, max-ack-pending, metrics, max-deliver, backoff, retained-delivery, lock, closed-flag, close, enqueue]
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
   - {resource: replay/nats.go, digest: sha256:83fc127159f51322, revision: 2075478}
-  - {resource: replay/nats_worker.go, digest: sha256:c3b4cd08ac6980a3, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:bf48408a79a45d07, revision: 2075478}
   - {resource: replay/worker.go, digest: sha256:8519afc70fc2607d, revision: 2075478}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:ffd3e4229cffda4f, revision: 2075478}
 ---
@@ -28,6 +28,8 @@ It does not say what makes a consumer one the worker compares, why the read does
 or what the 30 seconds are counted from.
 The Godoc of `types.ReplayConsumerMetrics` says when a worker sets and clears the four consumer gauges.
 It does not say which code makes those calls, or why a stopping worker clears them only after its last check has returned.
+`docs/replay-system.md` ("Failing messages and the consumer's pending limit") gives the at-limit `Warn` and `Info` lines and when each is logged.
+It does not say where the state behind them lives or which reads reach it.
 
 # How it works
 
@@ -138,6 +140,27 @@ and a no-op otherwise.
 and clears all three first, so a collector `Worker.SetMetrics` injects after construction receives the gauges.
 The series carry a cluster and a priority and nothing that names a worker.
 
+**The at-limit log.**
+`checkConsumers` hands every durable it read, compared or not, to `reportPendingLimit`,
+after `reportConsumer` and the Error lines for that durable:
+`NumAckPending`, `Config.MaxAckPending` and `undeliveredCount(NumPending)`, the three values the gauges were just set from.
+It hands over nothing for a durable whose result has no info, which is a failed read, a durable that does not exist,
+a closed replayer and one without a stream; there is no other request and no schedule of its own.
+The condition, `atPendingLimit`, is the one the Godoc of `types.ReplayConsumerMetrics` states:
+the limit is positive, the pending count is at or over it, and the undelivered count is above zero.
+The clamp in `undeliveredCount` keeps "above zero" as the server's count has it.
+
+The state is one boolean per durable name, the `atLimit` map.
+`housekeep` makes it beside `checkDue` and threads it through `housekeepingPass` into `checkConsumers`,
+so each cluster goroutine has its own and nothing else writes it.
+`reportPendingLimit` compares the condition with the boolean and returns when they agree.
+When they do not, it stores the condition and logs one line:
+a Warn when the condition holds, with the cluster, the priority, the three values and `pendingLimitSettings`,
+and an Info when it does not, with the same attributes but the settings.
+An entry is written only on a change, so a durable that was never at its limit has none.
+Nothing removes an entry: a durable not read keeps it, a deleted and recreated one keeps it until a read clears it with an Info,
+and the map goes with the goroutine, so the next worker starts with none.
+
 **The lock and the flag.**
 `mu` guards the cache and `redeliveryBackoff`, the schedule `enableRetainedDelivery` installs.
 The closed flag is an atomic value outside it.
@@ -175,6 +198,9 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - Every check makes exactly one call, a set or a clear, for each of the four gauges of each durable it covers.
 - The mismatch gauge is set only for a durable that was compared in the same check.
 - A worker's withdrawal of its consumer gauges at stop runs after its housekeeping goroutine has returned.
+- The at-limit check runs only for a durable whose read returned info, after that durable's gauge calls and Error lines.
+- The at-limit state of a cluster is read and written only by that cluster's housekeeping goroutine.
+- At most one at-limit line per durable per check.
 
 # Failure modes
 
@@ -209,6 +235,10 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
   The worker that stops withdraws series the other still reports, until the other's next check sets them again.
   On two replayers with different settings the shared mismatch series alternates between the two counts.
 - A process that is denied the consumer-info read never sets a gauge: every check clears all four.
+- A process that is denied the read never logs an at-limit line, and one that loses the permission keeps its last state silently:
+  the Debug line of the failed read is the only trace.
+- A pending count that is at the limit on one read and below it on the next alternates Warn and Info, one line per read;
+  a dip that begins and ends between two reads logs nothing.
 
 # Where to look
 
@@ -223,6 +253,8 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
   `replay/nats_worker.go` → `(*natsBackend).reportConsumer`, `undeliveredCount`, `workerPriorities`, `(*natsBackend).start`;
   `replay/worker.go` → `(*WorkerConfig).consumerMetrics`, `(*WorkerConfig).resolveOptionalMetrics`;
   `types/replay_consumer_metrics.go` → `ReplayConsumerMetrics`
+- at-limit log: `replay/nats_worker.go` → `(*natsBackend).reportPendingLimit`, `atPendingLimit`, `(*natsBackend).checkConsumers`, `(*natsBackend).housekeep`,
+  `consumerAtPendingLimitLog`, `consumerOffPendingLimitLog`, `pendingLimitSettings`
 - callers: `replay/nats.go` → `(*NATSReplayer).Dequeue`, `(*NATSReplayer).dequeueWithWait`
 - drop of one handle: `replay/nats.go` → `(*NATSReplayer).invalidateConsumer`, `(*NATSReplayer).fetchReplayMessages`,
   `isConsumerGoneErr`
