@@ -141,6 +141,11 @@ the memory worker reports the interrupted payload through `WithOnDrop` with the 
 as it does for the payloads still waiting in its queue, because that queue does not survive the process.
 `WithExecuteTimeout` bounds an `ExecuteFunc` that honours its context.
 One that ignores its context holds `Stop()` until it returns, however long that takes.
+A NATS worker's `Stop()` also waits for a fetch in flight to end, because nothing can cancel one:
+up to about 250ms while the server answers, about 1.25s when it does not, and longer when the server's replies arrive late.
+Once the worker has seen the stop it starts no further fetch.
+`client.Close()` stops the client's replay worker and its mirror replay worker,
+and waits that long for each of them that runs on NATS.
 
 Everything the worker calls synchronously runs on a goroutine that `Stop()` waits for,
 so none of it may call `Stop()` or the client's `Close()`:
@@ -634,7 +639,12 @@ With default settings a payload survives only a few seconds:
 | Backend | Budget | Delay between attempts | Effective survival window |
 |---------|--------|------------------------|---------------------------|
 | Memory | `MaxAttempts` = 5 | 100 ms, 200 ms, 400 ms, 800 ms | about 1.5 s after the first attempt |
-| NATS | `MaxDeliver` = 5 | none (`Nak` requests immediate redelivery) | a handful of fetch cycles |
+| NATS | `MaxDeliver` = 5 | at least 100 ms, 200 ms, 400 ms, 800 ms | 2 to 3 s after the first attempt |
+
+On NATS the worker asks the server for each delay with a delayed `Nak`, `RetryDelay` doubling up to `MaxRetryDelay`.
+The delay is a floor: the retry runs once the server has redelivered the message into one of the worker's fetches and that fetch has ended.
+The window in the table is for a message alone in its queue.
+A message that is waiting out its delay still counts toward the consumer's `MaxAckPending`.
 
 Any outage longer than that leaves the returning cluster permanently behind.
 Use this policy only when replay loss is acceptable.
@@ -837,7 +847,7 @@ collectors implementing `types.ReplayStreamMetrics` instead:
 |---------|----------------|--------------|
 | Poison budget | `WithMaxAttempts(n)` (worker config, default 5) | `RetryBounded`: `WithMaxDeliver(n)` (replayer config, default 5); `RetryWhileRetained`: `WithMaxAttempts(n)` |
 | Retention bound | `WithRetryWindow(d)` (default 24 h) | Stream `MaxAge` (default 24 h) |
-| Backoff | `RetryDelay` doubling up to `MaxRetryDelay` | Same schedule, carried by delayed `Nak`; under `RetryBounded` the `Nak` has no delay |
+| Backoff | `RetryDelay` doubling up to `MaxRetryDelay` | Same schedule under both retry policies, carried by delayed `Nak`; a retry also waits for the fetch that delivers it |
 | Where retries run | In-process goroutine pool | NATS server redelivery |
 | Survives process crash | No (in-memory) | Yes (JetStream durable) |
 | Drop visibility | `OnDrop` callback | `OnDrop` callback for worker-directed drops; `MaxAge` expiry and `DiscardOld` eviction happen inside JetStream; `WithEvictionWatch()` reports them (best effort), otherwise watch the stream's own metrics |
@@ -930,7 +940,7 @@ so for those `AckWait` must exceed the time the caller takes to settle a message
 | Option | Default | Description |
 |--------|---------|-------------|
 | `WithBatchSize(n)` | 100 | Messages per dequeue (NATS only). Must not exceed the replayer's `WithMaxRequestBatch`, see [Replay Worker](#replay-worker-consumer) |
-| `WithPollInterval(d)` | 100ms | Polling interval when idle |
+| `WithPollInterval(d)` | 100ms | Pause before a worker looks again after it found nothing to replay, and between two checks of a closed gate. A NATS worker has by then had a 250ms fetch on each priority queue come back empty; it pauses this long after a failed fetch too |
 | `WithRetryDelay(d)` | 100ms | Base retry delay; doubles after every failed attempt |
 | `WithMaxRetryDelay(d)` | 30s | Maximum retry delay |
 | `WithRetryPolicy(p)` | `RetryWhileRetained` | `RetryWhileRetained` or `RetryBounded`, see [Retry Policies](#retry-policies) |
@@ -1420,6 +1430,14 @@ The NATS worker runs one goroutine per cluster.
 Each fetches a batch and executes its messages one after another,
 and retries come back as redeliveries through the same loop,
 so a cluster sees at most one replay attempt at a time from each worker process.
+Each pass fetches from one priority queue and, when that comes back empty, from the other.
+The server holds a fetch it cannot fill for 250ms,
+so an empty queue costs a pass 250ms before the other queue is asked,
+and a batch the server cannot fill reaches the executor only when its fetch expires.
+A fetch that fills its batch returns at once.
+With the default `PollInterval` an idle worker process sends about 7 pull requests a second.
+A fetch that ends with no reply from the server at all is logged at Error as a suspected stall;
+a server whose replies are only late can produce the same line.
 
 To hold replay back while a cluster warms up, close its gate:
 `helix.WithReplayGate` on a client-built worker, or `replay.WithClusterGate` on a worker you build

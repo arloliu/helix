@@ -78,3 +78,11 @@
   `holdWhileGated` polls the gate every `PollInterval` and sends nothing, and the lease keeps the held batch in progress.
 * **Update**: [Replay argument encoding](/replay/argument-encoding.md) refreshes the `replay/nats.go` digest only;
   the edit rewrites the `AckWait` doc comments, which that entry does not describe.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) adds the two forms of a fetch:
+  the worker's pull asks the server to hold the request for 250ms and cannot be cancelled,
+  why that form was taken over a shorter context and over a fetch that does not wait,
+  the stop check before each pull, what `Stop` waits for, the suspected-stall rule,
+  and the delayed NAK of a bounded retry.
+* **Update**: [Cluster gate](/replay/cluster-gate.md), [Replay argument encoding](/replay/argument-encoding.md),
+  [Client lifecycle order](/root/client-lifecycle-order.md) and [Observation hub](/root/observation-hub.md) refresh digests only;
+  the edits to the files they cite are the fetch wait, the bounded retry delay and doc comments, which those entries do not describe.

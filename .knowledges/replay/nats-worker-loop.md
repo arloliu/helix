@@ -1,14 +1,14 @@
 ---
 type: Mechanic
 title: NATS worker loop
-description: How a NATS worker's cluster goroutine asks the server for messages, where the size of each pull request is decided, what keeps a fetched batch from being redelivered while the worker holds it, what runs beside the fetch loop, and how the loop sees Stop.
-tags: [replay, nats, worker, fetch, batch-size, lease, in-progress, ack-wait, housekeeping, depth-gauge, stop]
+description: How a NATS worker's cluster goroutine asks the server for messages, how long each pull request is held and what ends it, where its size is decided, what keeps a fetched batch from being redelivered while the worker holds it, what runs beside the fetch loop, and how the loop sees Stop.
+tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lease, in-progress, ack-wait, housekeeping, depth-gauge, stop]
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:cc41f631931128f4, revision: 9416532}
-  - {resource: replay/nats.go, digest: sha256:758f81c4229819a8, revision: 9416532}
-  - {resource: replay/worker.go, digest: sha256:cbf8784e7748a541, revision: 9416532}
+  - {resource: replay/nats_worker.go, digest: sha256:ca70296f8f17de9b, revision: 9416532}
+  - {resource: replay/nats.go, digest: sha256:8c757e930dbb73e6, revision: 9416532}
+  - {resource: replay/worker.go, digest: sha256:74c3b2a6c40a18a1, revision: 9416532}
   - {resource: replay/validation.go, digest: sha256:04bb4d5ed1d72820, revision: 9416532}
 ---
 
@@ -25,16 +25,48 @@ it does not say which goroutine reads it, who ends that goroutine, or what `Stop
 The Godoc of `WithAckWait` says a worker keeps what it holds marked in progress and what that does not cover.
 It does not say why a message is released before its settle is published, why the set is keyed by stream sequence,
 or why the loop that marks is stopped by `start` and not by `Stop`.
+The Godoc of `Worker.Stop` says a NATS worker waits for a fetch in flight.
+It does not say why the worker's fetch cannot be cancelled, what ends one, or what the suspected-stall error is decided from.
 
 # How it works
 
 `Worker.Start` runs `natsBackend.start` once per cluster.
 Every pass of that loop calls `dequeueWithPriority`, which makes at most two pulls,
 one on the cluster's high-priority durable and one on its low-priority durable, in the order the priority settings give.
-Each pull is a `DequeueByPriority` call that is handed the worker's `BatchSize` unchanged.
+Each pull goes through `pull`, which returns `context.Canceled` without sending anything when the stop channel is closed,
+and otherwise calls `dequeueWithWait` with the worker's `BatchSize` unchanged and a wait of `natsFetchWait`, 250ms.
+
+**The two forms of a fetch.**
+`fetchReplayMessages` takes that wait, and `startFetch` sends the request in the form it selects.
+Zero is the form of the exported `Dequeue` and `DequeueByPriority`:
+`FetchContext` under a one-second context, which makes the client ask the server for an expiry of 90% of the time left,
+stop reading when the context ends, and end early when the caller's context does.
+A positive wait is `Fetch` with `FetchMaxWait`: the server holds a request it cannot fill for the wait and then ends it with a status,
+and the client reads until that status, a full batch, or `natsFetchSilence` (one second) past the wait in which nothing reached it.
+Every delivery the client receives starts that silence again.
+Nothing can cancel a request in this form.
+`startFetch` therefore checks the context once, before it sends, and the receive loop reads the batch to its end whatever the context does.
+
+Why the worker uses the second form and not a shorter context:
+under a context the client stops reading at its own deadline while the server's expiry is 90% of it,
+so the room for the reply shrinks with the deadline, to 25ms at 250ms,
+and a delivery that reaches the client after it has stopped reading is lost to the worker until its deadline passes.
+With `FetchMaxWait` the client waits a second past the expiry it asked for.
+Why not a fetch that does not wait: it ends on a status, a full batch, or a second in which no message arrived,
+and it cannot be cancelled either.
+At a consumer at `MaxAckPending` whose slots free one at a time, each delivery starts that second again:
+with ten slots freeing 400ms apart one such fetch stayed open for 5.0s, and its first message was executed only then.
+
+A fetch in the second form returns `errSuspectedFetchStall` when it ends with no delivery and no error from the batch,
+`natsFetchWait` plus `natsFetchSilence` or more after it began:
+the client gave up without the server's status ever arriving.
+`deliveries` counts every message the client handed over, decoded or not,
+so a corrupt message that was terminated in the fetch does not make it a stall.
+The loop treats the error like any other fetch error: one Error line, then `PollInterval`.
+No metric counts it.
 
 The size of the request is decided in one place, `fetchReplayMessages`,
-which `Dequeue` and `DequeueByPriority`, and through the latter the worker, all end in.
+which `Dequeue`, `DequeueByPriority` and the worker's `pull` all end in.
 It passes the requested size through `cappedBatch` before it calls the consumer's `Fetch`.
 `cappedBatch` lowers a request to the replayer's `MaxRequestBatch` when that is positive.
 The value is the replayer's local configuration, the one `getOrCreateConsumer` creates its consumers with.
@@ -116,7 +148,16 @@ It is separate from `backoffWait`, which every poll wait and the eviction watch 
 The stop context comes from `stopContext`, which cancels on a goroutine of its own when the stop channel closes.
 For a short time after the channel has closed the context can still look live.
 The fetch loop therefore asks `stopping`, which reads the stop channel itself,
-at the top of each pass and before it logs a fetch that failed, and the housekeeping loop asks it before each pass.
+at the top of each pass, before each pull and before it logs a fetch that failed, and the housekeeping loop asks it before each pass.
+The stop cancels a depth read and an attempt in flight; it does not end a fetch in flight.
+`start` returns only after that fetch has ended, so `Worker.Stop` waits for at most one fetch per cluster:
+the one in flight, or one that had passed the check in `pull` just before the stop.
+Whatever that fetch delivered is NAK'd by `nakTail` like any other unprocessed tail.
+
+**Bounded retries.**
+Under `RetryBounded` a failed delivery that is not the last is settled with a delayed NAK of
+`calculateBackoff(deliveryCount, RetryDelay, MaxRetryDelay)`, the schedule `settleRetained` uses.
+The last delivery is terminated, which is what frees its place in the consumer's pending count.
 
 # Invariants
 
@@ -128,6 +169,10 @@ at the top of each pass and before it logs a fetch that failed, and the housekee
 - The lease loop does nothing but mark: no read from the server, and no logging while it holds the mutex.
 - `leaseInterval` is positive for every `AckWait`; a ticker panics on an interval that is not.
 - No housekeeping pass starts after the stop channel has closed or the stop context has ended.
+- No pull request is sent once `pull` has seen the stop channel closed, and none in the worker's form under a context that has ended.
+- A fetch that was sent is read to its end; nothing the client received is dropped because the worker is stopping.
+- `errSuspectedFetchStall` is returned only for the worker's form, and only when nothing at all was delivered.
+- The exported `Dequeue` and `DequeueByPriority` keep the one-second form; only `pull` passes a wait.
 - The depth gauge is set only by a read that succeeds.
 - A fetch that fails after the stop channel has closed is not logged as a dequeue failure.
 - No pull request leaves `fetchReplayMessages` asking for more than a positive local `MaxRequestBatch`.
@@ -142,6 +187,18 @@ at the top of each pass and before it logs a fetch that failed, and the housekee
   the loop logs "failed to dequeue replay messages" at Error once per pass and waits `PollInterval`,
   and nothing is fetched until the durable carries a large enough limit again.
   Nothing in this package detects the difference.
+
+- A server that does not answer: each fetch ends after `natsFetchWait` plus `natsFetchSilence`,
+  the loop logs "failed to dequeue replay messages" at Error with the suspected-stall text and waits `PollInterval`.
+  `Worker.Stop` called during such a fetch waits out the rest of it.
+- Replies that are only late: a server whose status reaches the client after the silence has run out produces the same error,
+  and a delivery that reaches the client after it has given up is lost to the worker.
+  The server has counted that delivery, so under `RetryBounded` it has spent one.
+  The message is delivered again while it is still retained and its delivery budget allows another delivery,
+  once the deadline the server applies to it has passed, and it is received again only when a later pull asks for it.
+- A stall that begins after a delivery is not reported: the fetch returns the messages it has, with no error.
+- A failing bounded message keeps its place in the consumer's `MaxAckPending` through its delays,
+  so `MaxAckPending` failing messages hold back everything behind them until their last delivery is terminated.
 
 - An `AckWait` shorter than the window before the hand-over:
   a message is redelivered while the worker still holds it, is attempted twice, and under `RetryBounded` has spent a delivery.
@@ -169,7 +226,11 @@ at the top of each pass and before it logs a fetch that failed, and the housekee
 - consumer limit at creation: `replay/nats.go` → `(*NATSReplayer).getOrCreateConsumer`
 - construction check: `replay/validation.go` → `validateNATSBatchSize`
 - reject and warn: `replay/nats_worker.go` → `NewNATSWorkerChecked`, `NewNATSWorker`
-- the pulls of one pass: `replay/nats_worker.go` → `(*natsBackend).start`, `(*natsBackend).dequeueWithPriority`
+- the pulls of one pass: `replay/nats_worker.go` → `(*natsBackend).start`, `(*natsBackend).dequeueWithPriority`,
+  `(*natsBackend).pull`
+- the two forms of a fetch: `replay/nats.go` → `startFetch`, `(*NATSReplayer).fetchReplayMessages`,
+  `(*NATSReplayer).dequeueWithWait`, `natsFetchWait`, `natsFetchSilence`, `errSuspectedFetchStall`
+- bounded retry delay: `replay/nats_worker.go` → `(*natsBackend).processMessages`; `replay/worker.go` → `calculateBackoff`
 - lease: `replay/nats_worker.go` → `natsLease`, `(*natsLease).handOver`, `(*natsLease).sweep`, `(*natsLease).release`,
   `leaseInterval`
 - hand-over and lease loop: `replay/nats_worker.go` → `(*natsBackend).handOver`, `(*natsBackend).startLease`,

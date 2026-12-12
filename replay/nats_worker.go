@@ -36,8 +36,9 @@ const maxRedeliverySteps = 8
 const minLeaseInterval = 10 * time.Millisecond
 
 // recommendedWorkerAckWait is the AckWait below which a worker warns when it is built.
-// A message is first marked in progress once the fetch that carried it has ended,
-// and a fetch the server does not fill lasts about a second,
+// A message is first marked in progress once the fetch that carried it has ended.
+// A fetch the server does not fill ends after natsFetchWait while the server answers,
+// and natsFetchSilence or more later when its replies are late,
 // so a shorter AckWait leaves little or no room before that mark.
 const recommendedWorkerAckWait = 2 * time.Second
 
@@ -202,9 +203,11 @@ type natsDequeueResult struct {
 func (b *natsBackend) start(cluster types.ClusterID) {
 	defer b.wg.Done()
 
-	// Stop cancels the depth read, the fetch and the attempt in flight, so
-	// a server or a cluster that stops answering cannot hold Worker.Stop
-	// for their timeouts.
+	// Stop cancels the depth read and the attempt in flight,
+	// so a server or a cluster that stops answering cannot hold Worker.Stop for their timeouts.
+	// It does not cancel a fetch in flight, which nothing can: the fetch loop reads it to its end and then stops.
+	// So Stop waits for one fetch, the one in flight or one that had just passed the stop check in pull.
+	// fetchReplayMessages says what ends one; a delivery that arrives late keeps it open, so the wait has no constant bound.
 	base, cancelBase := stopContext(b.stopCh)
 
 	// The housekeeping goroutine is cancelled first and joined second,
@@ -251,10 +254,9 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 
 		highProcessed = result.highProcessed
 
-		// A batch fetch that is interrupted mid-stream (consumer deleted,
-		// ctx cancel, transport error) can still carry successfully fetched
-		// messages alongside the error. Process those first so they are
-		// Ack'd/Nak'd/Term'd before the error branch below backs off -
+		// A batch fetch that is interrupted mid-stream (consumer deleted, transport error)
+		// can still carry successfully fetched messages alongside the error.
+		// Process those first so they are Ack'd/Nak'd/Term'd before the error branch below backs off:
 		// otherwise each occurrence would burn a JetStream delivery attempt
 		// without execute() ever running on the fetched messages.
 		if len(result.msgs) > 0 {
@@ -264,7 +266,7 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 
 		if result.err != nil {
 			if b.stopping() {
-				return // Stop cut the fetch short; that is not a failure.
+				return // A pull the stop refused, or a fetch that failed while the worker was stopping, is not a failure.
 			}
 			b.config.Logger.Error("failed to dequeue replay messages",
 				"cluster", b.clusterName(cluster),
@@ -352,7 +354,7 @@ func (b *natsBackend) logFailedMarks(cluster types.ClusterID, failed []error) {
 
 // stopping reports whether Stop has been called.
 // It reads the stop channel itself: the stop context is cancelled by another goroutine,
-// which may not have run yet when a fetch that Stop cut short returns.
+// which may not have run yet when the caller looks.
 func (b *natsBackend) stopping() bool {
 	select {
 	case <-b.stopCh:
@@ -407,6 +409,18 @@ func (b *natsBackend) ticker(loop natsLoop, cluster types.ClusterID, interval ti
 	return ticker.C, ticker.Stop
 }
 
+// pull fetches one batch of one priority for the fetch loop, asking the server to hold the request for natsFetchWait.
+// It sends nothing once the stop has been seen, and returns context.Canceled:
+// a fetch with a wait cannot be cancelled, so a worker that went on to the next one would keep Stop waiting for it too.
+// The check and the send are two steps, so a stop that arrives between them does not prevent that one pull.
+func (b *natsBackend) pull(ctx context.Context, cluster types.ClusterID, priority types.PriorityLevel) ([]ReplayMessage, error) {
+	if b.stopping() {
+		return nil, context.Canceled
+	}
+
+	return b.replayer.dequeueWithWait(ctx, cluster, priority, b.config.BatchSize, natsFetchWait)
+}
+
 // dequeueWithPriority fetches messages based on priority settings.
 func (b *natsBackend) dequeueWithPriority(ctx context.Context, cluster types.ClusterID, highProcessed, ratio int) natsDequeueResult {
 	if b.config.StrictPriority {
@@ -418,12 +432,12 @@ func (b *natsBackend) dequeueWithPriority(ctx context.Context, cluster types.Clu
 
 // dequeueStrict drains high priority completely before low priority.
 func (b *natsBackend) dequeueStrict(ctx context.Context, cluster types.ClusterID) natsDequeueResult {
-	msgs, err := b.replayer.DequeueByPriority(ctx, cluster, types.PriorityHigh, b.config.BatchSize)
+	msgs, err := b.pull(ctx, cluster, types.PriorityHigh)
 	if err != nil || len(msgs) > 0 {
 		return natsDequeueResult{msgs: msgs, err: err}
 	}
 	// High queue empty, try low
-	msgs, err = b.replayer.DequeueByPriority(ctx, cluster, types.PriorityLow, b.config.BatchSize)
+	msgs, err = b.pull(ctx, cluster, types.PriorityLow)
 
 	return natsDequeueResult{msgs: msgs, err: err}
 }
@@ -441,7 +455,7 @@ func (b *natsBackend) dequeueWithRatio(ctx context.Context, cluster types.Cluste
 
 // dequeueLowFirst tries low priority first, falls back to high.
 func (b *natsBackend) dequeueLowFirst(ctx context.Context, cluster types.ClusterID) natsDequeueResult {
-	msgs, err := b.replayer.DequeueByPriority(ctx, cluster, types.PriorityLow, b.config.BatchSize)
+	msgs, err := b.pull(ctx, cluster, types.PriorityLow)
 	if err != nil {
 		// Forward messages fetched before the error; see natsDequeueResult.
 		// highProcessed is left at its zero value here, matching the
@@ -456,7 +470,7 @@ func (b *natsBackend) dequeueLowFirst(ctx context.Context, cluster types.Cluster
 		return natsDequeueResult{msgs: msgs, highProcessed: 0} // Reset counter
 	}
 	// Low queue empty, fall back to high
-	msgs, err = b.replayer.DequeueByPriority(ctx, cluster, types.PriorityHigh, b.config.BatchSize)
+	msgs, err = b.pull(ctx, cluster, types.PriorityHigh)
 	newCount := 0
 	if len(msgs) > 0 {
 		newCount = 1
@@ -467,7 +481,7 @@ func (b *natsBackend) dequeueLowFirst(ctx context.Context, cluster types.Cluster
 
 // dequeueHighFirst tries high priority first, falls back to low.
 func (b *natsBackend) dequeueHighFirst(ctx context.Context, cluster types.ClusterID, highProcessed int) natsDequeueResult {
-	msgs, err := b.replayer.DequeueByPriority(ctx, cluster, types.PriorityHigh, b.config.BatchSize)
+	msgs, err := b.pull(ctx, cluster, types.PriorityHigh)
 	if err != nil {
 		// Forward messages fetched before the error; see natsDequeueResult.
 		// Only advance the counter when messages were actually forwarded:
@@ -489,7 +503,7 @@ func (b *natsBackend) dequeueHighFirst(ctx context.Context, cluster types.Cluste
 		return natsDequeueResult{msgs: msgs, highProcessed: highProcessed + 1}
 	}
 	// High queue empty, try low (don't starve if high is empty)
-	msgs, err = b.replayer.DequeueByPriority(ctx, cluster, types.PriorityLow, b.config.BatchSize)
+	msgs, err = b.pull(ctx, cluster, types.PriorityLow)
 	newCount := highProcessed
 	if len(msgs) > 0 {
 		newCount = 0 // Reset counter
@@ -564,8 +578,9 @@ func (b *natsBackend) processMessages(ctx context.Context, msgs []ReplayMessage,
 				b.termMessage(msg, "max retries exceeded")
 				b.recordDrop(msg, err, types.ReplayDropMaxAttempts)
 			} else {
-				// Nak for redelivery
-				b.nakMessage(msg, "retry", 0)
+				// NAK for redelivery after the backoff of this delivery, so a failing message is not retried once per fetch.
+				attempt := int(min(msg.DeliveryCount, 1<<30)) //nolint:gosec // clamped before conversion
+				b.nakMessage(msg, "retry", calculateBackoff(attempt, b.config.RetryDelay, b.config.MaxRetryDelay))
 				b.config.Logger.Warn("replay execution failed, will retry",
 					"cluster", b.clusterName(msg.Payload.TargetCluster),
 					"attempt", msg.DeliveryCount,
@@ -773,6 +788,7 @@ func (b *natsBackend) ackMessage(msg ReplayMessage) error {
 }
 
 // nakMessage requests redelivery, after delay when it is positive.
+// The delay is a floor: the next attempt runs when a later fetch on the message's queue has delivered it and ended.
 func (b *natsBackend) nakMessage(msg ReplayMessage, reason string, delay time.Duration) {
 	// A message accepts one acknowledgement: a plain Nak followed by a
 	// delayed one would redeliver immediately and fail the second call.

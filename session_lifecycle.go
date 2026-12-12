@@ -289,6 +289,11 @@ func (c *CQLClient) IsDraining(cluster ClusterID) bool {
 // Close DOES wait for the configured ReplayWorker to finish via its Stop()
 // method, which blocks until the worker's in-flight batch returns,
 // also when another goroutine is already stopping the same worker.
+// A NATS worker's Stop also waits for a fetch in flight to end:
+// up to about 250ms while the server answers and about 1.25s when it does not,
+// and longer when the server's replies arrive late.
+// Close stops the ReplayWorker and the mirror replay worker one after the other,
+// and waits that long for each of them that is a NATS worker.
 // The worker's own timeouts bound an executor that honours its context;
 // Close waits for as long as an executor or a worker callback takes to return.
 //

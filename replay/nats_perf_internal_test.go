@@ -9,7 +9,9 @@ package replay
 import (
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/tinylib/msgp/msgp"
 
 	"github.com/arloliu/helix/types"
@@ -214,5 +216,81 @@ func BenchmarkEncodeArgsPreallocLarge(b *testing.B) {
 		if _, err := encodeArgs(args); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkNATSWorker_Drain times a worker replaying a stored backlog of 1000 messages from a server in the same process.
+// The mixes differ in what the worker's scheduling fetches find:
+// a high-priority backlog fills every fetch, a low-priority one is reached only past one fetch on the empty high queue per batch,
+// and a mix of ten to one meets both queues.
+// One iteration lasts from milliseconds to seconds, so run it with -benchtime 1x.
+func BenchmarkNATSWorker_Drain(b *testing.B) {
+	const backlog = 1000
+	mixes := []struct {
+		name       string
+		priorityOf func(i int) types.PriorityLevel
+	}{
+		{name: "all-high", priorityOf: func(int) types.PriorityLevel { return types.PriorityHigh }},
+		{name: "all-low", priorityOf: func(int) types.PriorityLevel { return types.PriorityLow }},
+		{name: "ten-high-to-one-low", priorityOf: func(i int) types.PriorityLevel {
+			if i%11 == 10 {
+				return types.PriorityLow
+			}
+
+			return types.PriorityHigh
+		}},
+	}
+	for _, mix := range mixes {
+		b.Run(mix.name, func(b *testing.B) {
+			js := startNATSForTest(b)
+			iteration := 0
+			for b.Loop() {
+				b.StopTimer()
+				// A stream of its own: a stream drops a payload it has stored before.
+				stream := fmt.Sprintf("drain-%d", iteration)
+				iteration++
+				replayer := newTestReplayer(b, js, stream, stream)
+				for i := range backlog {
+					require.NoError(b, replayer.Enqueue(b.Context(), distinctPayload(mix.priorityOf(i), i)))
+				}
+				replayed := newPayloadLog(backlog)
+				worker := NewNATSWorker(replayer, succeed, WithBatchSize(100), WithOnSuccess(replayed.add))
+				b.Cleanup(worker.Stop) // a drain that times out must not leave the worker running
+				b.StartTimer()
+
+				require.NoError(b, worker.Start())
+				select {
+				case <-replayed.reached:
+				case <-time.After(time.Minute):
+					b.Fatal("the backlog did not drain")
+				}
+
+				b.StopTimer()
+				worker.Stop()
+				b.StartTimer()
+			}
+		})
+	}
+}
+
+// BenchmarkNATSWorker_IdlePulls reports how many pull requests a worker process with nothing to replay sends in a second.
+// Each iteration watches an idle worker for four seconds, so run it with -benchtime 1x.
+func BenchmarkNATSWorker_IdlePulls(b *testing.B) {
+	const window = 4 * time.Second
+	js := startNATSForTest(b)
+	iteration := 0
+	for b.Loop() {
+		stream := fmt.Sprintf("idle-%d", iteration)
+		iteration++
+		replayer := newTestReplayer(b, js, stream, stream)
+		pulls := observePulls(b, js, stream)
+		worker := NewNATSWorker(replayer, succeed)
+
+		require.NoError(b, worker.Start())
+		time.Sleep(window)
+		sent := len(pulls)
+		worker.Stop()
+
+		b.ReportMetric(float64(sent)/window.Seconds(), "pulls/s")
 	}
 }

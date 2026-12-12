@@ -412,13 +412,13 @@ func (c *parkedFetchConsumer) Fetch(int, ...jetstream.FetchOpt) (jetstream.Messa
 	close(c.entered)
 	<-c.release
 
-	return nil, errors.New("fetch cut short")
+	return nil, errors.New("the fetch failed")
 }
 
-// TestNATSBackend_FetchCutShortByStopIsNotADequeueFailure proves a fetch that fails after Stop logs no error.
+// TestNATSBackend_FetchThatFailsDuringStopIsNotADequeueFailure proves a fetch that fails after Stop logs no error.
 // The fetch is released only after the stop channel has closed,
 // so the stop can be seen when the fetch returns, whether or not the stop context has been cancelled by then.
-func TestNATSBackend_FetchCutShortByStopIsNotADequeueFailure(t *testing.T) {
+func TestNATSBackend_FetchThatFailsDuringStopIsNotADequeueFailure(t *testing.T) {
 	consumer := &parkedFetchConsumer{entered: make(chan struct{}), release: make(chan struct{})}
 	release := sync.OnceFunc(func() { close(consumer.release) })
 	logger := &recordingWorkerLogger{}
@@ -437,7 +437,7 @@ func TestNATSBackend_FetchCutShortByStopIsNotADequeueFailure(t *testing.T) {
 	release()
 
 	awaitClosed(t, returned, "start must return once the fetch has ended")
-	require.Zero(t, logger.errorCount.Load(), "a fetch cut short by Stop is not a dequeue failure")
+	require.Zero(t, logger.errorCount.Load(), "a fetch that fails while the worker stops is not a dequeue failure")
 }
 
 // TestNATSBackend_ReadsDepthWhileTheFetchLoopIsBusy proves the depth gauge does not freeze behind the fetch loop:
