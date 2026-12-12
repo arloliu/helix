@@ -1,6 +1,6 @@
 package types
 
-// Reasons a replay worker gives when it permanently drops a payload.
+// Reasons a replay worker gives when it reports a drop of a payload it gave up on.
 // They are the values of the reason label on the per-reason drop series
 // reported through [ReplayBacklogMetrics].
 const (
@@ -47,8 +47,10 @@ const (
 //     Payloads leave the queue oldest first, so this approximates the age of
 //     the backlog head.
 //     Reset to 0 when the worker finds the queue empty.
-//   - IncReplayWorkerDropped: incremented once per payload the worker gives
-//     up on, labelled with one of the ReplayDrop reason constants.
+//   - IncReplayWorkerDropped: incremented for each drop the worker reports,
+//     labelled with one of the ReplayDrop reason constants.
+//     It counts reports: the NATS worker can report one message more than once,
+//     and the count then includes it each time (see the replay package's WithOnDrop).
 //     Unlike the replay_dropped_total series it never counts enqueue
 //     failures.
 type ReplayBacklogMetrics interface {

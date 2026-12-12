@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 
+	"github.com/arloliu/helix/internal/metrics"
 	"github.com/arloliu/helix/types"
 )
 
@@ -62,16 +63,19 @@ func (l *settleLog) snapshot() []string {
 	return append([]string(nil), l.entries...)
 }
 
-// delivery returns a delivery of the message at stream sequence seq whose settle calls are written to l.
-func (l *settleLog) delivery(seq, deliveryCount uint64) ReplayMessage {
+// loggedSeq is the stream sequence of every delivery a settleLog builds.
+const loggedSeq = 7
+
+// delivery returns a delivery of the message at stream sequence loggedSeq whose settle calls are written to l.
+func (l *settleLog) delivery(deliveryCount uint64) ReplayMessage {
 	return ReplayMessage{
-		Payload:          numberedPayload(types.ClusterA, int(seq)),
+		Payload:          numberedPayload(types.ClusterA, loggedSeq),
 		ackFunc:          func() error { l.add("ack"); return nil },
 		nakFunc:          func() error { l.add("nak"); return nil },
 		nakWithDelayFunc: func(time.Duration) error { l.add("nak"); return nil },
 		termFunc:         func() error { l.add("term"); return nil },
 		DeliveryCount:    deliveryCount,
-		StreamSequence:   seq,
+		StreamSequence:   loggedSeq,
 	}
 }
 
@@ -132,7 +136,7 @@ func TestNATSBackend_ReleasedBudgetOfAHeldDeliveryStartsAgain(t *testing.T) {
 	b.config.OnDrop = func(types.ReplayPayload, error) { log.add("drop") }
 	poison := errors.New("poison")
 
-	b.settleRetained(log.delivery(7, 1), poison)
+	b.settleRetained(log.delivery(1), poison)
 	require.Equal(t, []string{"nak"}, log.snapshot(), "the first verdict of a budget of two is retried")
 	require.Equal(t, map[uint64]int{7: 1}, b.deadLetters)
 
@@ -146,7 +150,7 @@ func TestNATSBackend_ReleasedBudgetOfAHeldDeliveryStartsAgain(t *testing.T) {
 
 		return poison
 	}
-	returned := inBackground(func() { b.processMessages(t.Context(), []ReplayMessage{log.delivery(7, 2)}, true) })
+	returned := inBackground(func() { b.processMessages(t.Context(), []ReplayMessage{log.delivery(2)}, true) })
 	awaitClosed(t, entered, "the second delivery must reach the executor")
 
 	b.reportDepth(t.Context(), types.ClusterA)
@@ -160,7 +164,7 @@ func TestNATSBackend_ReleasedBudgetOfAHeldDeliveryStartsAgain(t *testing.T) {
 	require.Equal(t, []string{"nak", "nak"}, log.snapshot(), "the held delivery's verdict counts 1 again: NAK, no Term, no drop")
 	require.Equal(t, map[uint64]int{7: 1}, b.deadLetters, "and leaves a count of 1 behind")
 
-	b.settleRetained(log.delivery(7, 1), poison)
+	b.settleRetained(log.delivery(1), poison)
 	require.Equal(t, []string{"nak", "nak", "term", "drop"}, log.snapshot(),
 		"a different message at sequence 7 starts from the count left behind and is terminated on its first verdict")
 }
@@ -317,4 +321,42 @@ func TestNATSReplayer_PendingByClusterContract(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, got)
 	})
+}
+
+// TestNATSBackend_SentTermThatDoesNotSettleReportsTheDropAgain shows what this worker does
+// when a message it sent a Term for is delivered again, as it is when the Term never reaches the server:
+// the Term released the dead-letter count, so the message starts a new one and is reported a second time,
+// and a later successful replay of it is acknowledged and reported as well.
+// It shows the worker's own handling of the deliveries it is given, not any delivery guarantee.
+func TestNATSBackend_SentTermThatDoesNotSettleReportsTheDropAgain(t *testing.T) {
+	log := &settleLog{}
+	b := budgetBackend(budgetReplayer(nil), metrics.NewNopMetrics(), map[uint64]int{})
+	fail := true
+	b.execute = func(context.Context, types.ReplayPayload) error {
+		if fail {
+			return errors.New("poison")
+		}
+
+		return nil
+	}
+	b.config.OnDrop = func(types.ReplayPayload, error) { log.add("drop") }
+	b.config.OnSuccess = func(types.ReplayPayload) { log.add("success") }
+	deliver := func(deliveryCount uint64) {
+		b.processMessages(t.Context(), []ReplayMessage{log.delivery(deliveryCount)}, true)
+	}
+
+	deliver(1)
+	deliver(2)
+	require.Equal(t, []string{"nak", "term", "drop"}, log.snapshot(), "the second verdict spends the budget")
+	require.Empty(t, b.deadLetters, "the sent Term released the count")
+
+	deliver(3)
+	deliver(4)
+	require.Equal(t, []string{"nak", "term", "drop", "nak", "term", "drop"}, log.snapshot(),
+		"delivered again, the message starts a new count and is reported a second time")
+
+	fail = false
+	deliver(5)
+	require.Equal(t, []string{"nak", "term", "drop", "nak", "term", "drop", "ack", "success"}, log.snapshot(),
+		"and it can still be replayed after two reports")
 }

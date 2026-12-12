@@ -1047,18 +1047,17 @@ func TestNATSBackend_SettleRetained_RejectedStatementDoesNotConsumeBudget(t *tes
 	assert.Empty(t, b.deadLetters, "a rejected statement is not a dead-letter attempt")
 }
 
-// A refused Term on an exhausted poison budget keeps the budget: the
-// message comes back after AckWait, the next settlement Terms it again and
-// drops it as soon as the server accepts, instead of starting a fresh
-// budget for the same poison payload.
-func TestNATSBackend_SettleRetained_RefusedTermKeepsDeadLetterBudget(t *testing.T) {
+// A Term that could not be sent on an exhausted poison budget keeps the budget:
+// the message comes back after AckWait, the next settlement Terms it again
+// and drops it as soon as the Term is sent, instead of starting a fresh budget for the same poison payload.
+func TestNATSBackend_SettleRetained_UnsentTermKeepsDeadLetterBudget(t *testing.T) {
 	const seq = 7
 
 	var naks, terms int
 	msg := ReplayMessage{
 		Payload:          types.ReplayPayload{TargetCluster: types.ClusterA, Query: "INSERT test"},
 		nakWithDelayFunc: func(time.Duration) error { naks++; return nil },
-		termFunc:         func() error { terms++; return errors.New("term refused") },
+		termFunc:         func() error { terms++; return errors.New("term not sent") },
 		DeliveryCount:    1,
 		StreamSequence:   seq,
 	}
@@ -1079,16 +1078,16 @@ func TestNATSBackend_SettleRetained_RefusedTermKeepsDeadLetterBudget(t *testing.
 
 	b.settleRetained(msg, poison)
 	require.Equal(t, 1, terms, "second dead-letter attempt exhausts MaxAttempts=2")
-	assert.Zero(t, dropped, "a refused Term is not a drop: the message comes back")
-	assert.Equal(t, 2, b.deadLetters[seq], "the refused Term keeps the budget")
+	assert.Zero(t, dropped, "a Term that could not be sent is not a drop: the message comes back")
+	assert.Equal(t, 2, b.deadLetters[seq], "the unsent Term keeps the budget")
 
-	// The server redelivers the message after AckWait; this time it accepts the Term.
+	// The server redelivers the message after AckWait; this time the Term is sent.
 	msg.termFunc = func() error { terms++; return nil }
 	msg.DeliveryCount = 2
 	b.settleRetained(msg, poison)
 	assert.Equal(t, 1, naks, "the redelivery is not retried again")
 	assert.Equal(t, 2, terms, "the redelivery is terminated at once")
-	assert.Equal(t, 1, dropped, "and dropped as soon as the server accepts the Term")
+	assert.Equal(t, 1, dropped, "and dropped as soon as the Term is sent")
 	assert.Equal(t, []string{types.ReplayDropDeadLetter}, drops.reasons)
 	assert.Empty(t, b.deadLetters, "the counter is released with the message")
 }

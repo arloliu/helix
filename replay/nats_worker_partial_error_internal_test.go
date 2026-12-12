@@ -271,7 +271,7 @@ type fakeMsg struct {
 	jetstream.Msg
 	data    []byte
 	seq     uint64 // the stream sequence Metadata reports
-	termErr error  // returned by Term, so a test can refuse a termination
+	termErr error  // returned by Term, so a test can fail to send one
 }
 
 func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
@@ -301,7 +301,7 @@ type fakeTrackedMsg struct {
 	seq     uint64 // the stream sequence Metadata reports
 	data    []byte
 	events  chan testEvent
-	termErr error // returned by Term, so a test can refuse a termination
+	termErr error // returned by Term, so a test can fail to send one
 	// after, when set, is called once a call has reported its event, and its error is what the call returns.
 	// A test parks a call in it, or fails one.
 	after func(ev testEvent) error
@@ -914,7 +914,7 @@ func TestFetch_TerminatesBatchAboveTheLimit(t *testing.T) {
 	validData, err := valid.MarshalMsg(nil)
 	require.NoError(t, err)
 
-	for name, termErr := range map[string]error{"Term accepted": nil, "Term refused": errors.New("term refused")} {
+	for name, termErr := range map[string]error{"Term sent": nil, "Term not sent": errors.New("term not sent")} {
 		t.Run(name, func(t *testing.T) {
 			events := make(chan testEvent, 4)
 			ch := make(chan jetstream.Msg, 2)

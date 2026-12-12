@@ -143,3 +143,10 @@
   and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the digests of
   `replay/nats.go`, `replay/nats_worker.go` and `replay/worker.go` only;
   the edit is the release on the depth read and its Godoc, which those entries do not describe.
+* **Update**: [NATS poison budget](/replay/nats-poison-budget.md) adds the failure mode of a `Term` whose client call returned nil and that never reached the server:
+  the redelivery starts a new count and is reported a second time.
+  [NATS consumers](/replay/nats-consumers.md), [NATS worker loop](/replay/nats-worker-loop.md), [Cluster gate](/replay/cluster-gate.md),
+  [Replay argument encoding](/replay/argument-encoding.md) and [Client lifecycle order](/root/client-lifecycle-order.md)
+  refresh the digests of `replay/nats.go`, `replay/nats_worker.go` and `replay/worker.go` only,
+  and [Series created on first use](/contrib/metrics/vm/first-use-series.md) that of `contrib/metrics/vm/vm.go`;
+  the edits are doc comments on what a sent `Ack` or `Term` and a reported drop mean, and the text of the corrupt-message log line, which those entries do not describe.

@@ -146,12 +146,13 @@ type WorkerConfig struct {
 	// The error and attempt number are provided.
 	OnError func(payload types.ReplayPayload, err error, attempt int)
 
-	// OnDrop is called once when the worker permanently drops a payload
-	// (optional). Both backends invoke it; the reason is reported through
+	// OnDrop is called for each drop the worker reports, when it gives up on a payload (optional).
+	// Both backends invoke it; the reason is reported through
 	// the optional types.ReplayBacklogMetrics interface and the worker log.
-	// A NATS message the stream evicts on its own (MaxAge expiry, or a
-	// stream limit with DiscardOld) never reaches the worker and is not
-	// reported here; watch JetStream's stream and consumer metrics for it.
+	// The memory worker reports each payload once; on the NATS worker see [WithOnDrop].
+	// The stream evicting a NATS message on its own (MaxAge expiry, or a stream limit with DiscardOld)
+	// calls nothing here; watch JetStream's stream and consumer metrics for it.
+	// A delivery of such a message that the worker already holds is settled like any other and can still be reported.
 	OnDrop func(payload types.ReplayPayload, err error)
 
 	// ClusterGate answers whether replay to a cluster may execute now; nil
@@ -323,7 +324,11 @@ func WithOnError(fn func(types.ReplayPayload, error, int)) WorkerOption {
 // (another process's acknowledgements count as removals it did not make),
 // and an acknowledgement the server applies just before a poll and the
 // worker counts just after it is reported once and offset in the next
-// interval. The memory worker ignores the option.
+// interval.
+// The count can be low as well:
+// the watch subtracts every acknowledgement and Term this process sent,
+// so one that never reached the server cancels a real removal in the same interval.
+// The memory worker ignores the option.
 //
 // A NATS worker releases the dead-letter budgets ([RetryWhileRetained]) of the sequences the stream no longer holds
 // on each successful read of its queue depth, with or without this option,
@@ -393,10 +398,27 @@ func WithClusterGate(gate func(cluster types.ClusterID) bool) WorkerOption {
 }
 
 // WithOnDrop sets the drop callback,
-// invoked synchronously on a worker goroutine once per payload the worker gives up on,
+// invoked synchronously on a worker goroutine for each drop the worker reports,
 // including during the shutdown sweep while [Worker.Stop] is waiting.
 // It must not call [Worker.Stop] or the owning client's Close:
 // both wait for the goroutine that invoked it and would deadlock (see [Worker.Stop]).
+//
+// The memory worker reports each payload it gives up on once, and the payload is gone.
+// On the NATS worker a report is a notification, not a record.
+// The worker sends a [ReplayMessage.Term] for a message, or tries to, before it reports it,
+// and the server does not confirm the Term.
+// Under [RetryWhileRetained] a Term that never reaches the server brings the message back,
+// so one message can be reported more than once, and a reported message can still be replayed later.
+// Under [RetryBounded] a message whose Term never reaches the server stays in the stream undelivered
+// until the stream's limits remove it.
+// A message can also go unreported:
+// when the process stops between the Term and the callback,
+// under [RetryWhileRetained] when the stream removed the message while the worker was executing it,
+// which starts its dead-letter count again,
+// and under [RetryBounded] when the last delivery the server permits ends without an attempt,
+// for example because the process ended while it held the message.
+// A callback that feeds a dead-letter store therefore needs an insert that is idempotent on the payload,
+// and the store is not a complete record of the payloads the worker gave up on.
 func WithOnDrop(fn func(types.ReplayPayload, error)) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.OnDrop = fn
@@ -787,8 +809,8 @@ func (c *WorkerConfig) allows(cluster types.ClusterID) (allowed bool) {
 	return c.ClusterGate(cluster)
 }
 
-// observeDrop records one permanently dropped payload exactly once: the
-// drop counters, the per-reason series, the log line, and OnDrop.
+// observeDrop reports one drop: the drop counters, the per-reason series, the log line, and OnDrop.
+// Each call is one report; on the NATS worker one message can be reported more than once (see WithOnDrop).
 // reason is one of the types.ReplayDrop constants; attrs are extra log
 // fields.
 func (c *WorkerConfig) observeDrop(payload types.ReplayPayload, err error, reason string, attrs ...any) {

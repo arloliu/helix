@@ -141,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is a call to make before `Start`, which is when `NewCQLClient` makes it.
   On a worker that is running or has been stopped it returns without replacing the collector and logs nothing,
   where it replaced the collector under the worker's goroutines, a data race.
+- **The NATS worker's log line for a message that does not decode reads `corrupt replay message could not be decoded`,**
+  where it read `corrupt replay message terminated`.
+  The level (`Error`) and the attributes are unchanged.
+  The line is written whether or not the `Term` could be sent, so it no longer says the message was terminated.
 
 ### Fixed
 
@@ -248,6 +252,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The counts are keyed by stream sequence only,
   so stop every worker on a stream before deleting and creating it again or restoring it:
   see [Recreating or restoring the replay stream](docs/replay-system.md#recreating-or-restoring-the-replay-stream).
+
+### Documentation
+
+- **`OnDrop`, `OnCorruptMessage` and the replay drop and stream counters now say what a report means.**
+  A NATS worker's `Ack` or `Term` is sent when the client call returns nil:
+  it is handed to the client's publish path, which may buffer it, and the server does not confirm it.
+  On the NATS worker `OnDrop` and the worker drop counters therefore count reports, not messages:
+  under `RetryWhileRetained` a `Term` that never reaches the server brings the message back,
+  which can be reported a second time and can still be replayed after it was reported.
+  A drop can also go unreported, when the process stops between the `Term` and the callback,
+  or when the stream removed the message while the worker was executing it,
+  and under `RetryBounded` a message is given up without a report
+  when the last delivery the server permits ends without an attempt.
+  A dead-letter store fed by `OnDrop` needs an insert that is idempotent on the payload, and it is not a complete record.
+  `OnCorruptMessage` and `{prefix}_replay_corrupt_total` count deliveries that did not decode,
+  whether or not the `Term` could be sent;
+  `{prefix}_replay_term_failed_total` counts `Term`s the client could not send, not ones lost after;
+  and the eviction count of `WithEvictionWatch` can be low as well as high.
+  The memory worker reports each payload it gives up on once.
+  The behaviour is not new; the documentation said "once" and "permanently".
 
 ## [1.12.0] — 2026-11-14
 

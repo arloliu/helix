@@ -34,6 +34,19 @@ func TestEvictionLedger_CountsRemovalsThisProcessDidNotSettle(t *testing.T) {
 	require.Equal(t, uint64(1), l.observe(created, 3, 10, 1), "publishes and removals in one interval net out exactly")
 }
 
+// TestEvictionLedger_SentSettlementCancelsAnUnrelatedRemoval shows that the ledger counts settlements this process sent,
+// not ones the server applied: a settlement that never reached the server cancels a removal by the stream
+// in the same interval, so the eviction count is low.
+func TestEvictionLedger_SentSettlementCancelsAnUnrelatedRemoval(t *testing.T) {
+	created := ledgerCreated
+
+	l := seededLedger(2, 2)
+	require.Zero(t, l.observe(created, 1, 2, 1), "one removal and one sent settlement net to nothing")
+
+	l = seededLedger(2, 2)
+	require.Equal(t, uint64(1), l.observe(created, 1, 2, 0), "the same removal without a settlement is reported")
+}
+
 func TestEvictionLedger_LateSettlementIsCreditedForOneInterval(t *testing.T) {
 	created := ledgerCreated
 	l := seededLedger(4, 4)
