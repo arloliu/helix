@@ -508,6 +508,11 @@ func WithOnCorruptMessage(fn func(err error)) NATSReplayerOption {
 // a consumer inactivity threshold or subject delete markers.
 // The error lists every condition the stream fails.
 //
+// A [Worker] built on a bound replayer checks the same conditions again on each depth read, about once a second,
+// because the administrator can change the stream at any time.
+// It logs an error when the stream starts failing them or fails them differently,
+// and an info line when it meets them again; it stops nothing and changes nothing.
+//
 // Every publish of a bound replayer names the stream it expects,
 // so the server refuses a message whose subject another stream holds now; see [NATSReplayer.Enqueue].
 //
