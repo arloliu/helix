@@ -660,9 +660,24 @@ func (w *Worker) IsRunning() bool {
 // This method is called by the client during initialization to propagate
 // cluster names configured via WithClusterNames.
 //
+// It is a call to make before [Worker.Start].
+// On a worker that has been started, whether it is still running or has been stopped,
+// SetClusterNames changes nothing.
+// It is not safe while a Dequeue or DequeueByPriority on the worker's [NATSReplayer] may report a corrupt message,
+// before Start as well:
+// that report runs on the caller's goroutine and reads the names.
+//
 // Parameters:
 //   - names: The cluster names to use in log messages
 func (w *Worker) SetClusterNames(names types.ClusterNames) {
+	// Start and Stop make their transitions under the same lock,
+	// so the names are written before any worker goroutine exists or not at all.
+	w.lifecycle.Lock()
+	defer w.lifecycle.Unlock()
+
+	if w.running.Load() || w.stopped.Load() {
+		return
+	}
 	w.config.ClusterNames = names
 }
 
