@@ -163,3 +163,5 @@
   and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the `replay/worker.go` digest,
   and [Series created on first use](/contrib/metrics/vm/first-use-series.md) that of `contrib/metrics/vm/vm.go`;
   the edits are doc comments, which those entries do not describe.
+* **Update**: every entry that cites `replay/nats.go`, `replay/worker.go` or `types/replay_consumer_metrics.go` refreshes that digest only;
+  the edits are doc comments on the consumer check, the consumer gauges, `Worker.Start`, `Worker.Stop` and `ReplayMessage.Term`, which those entries do not describe.

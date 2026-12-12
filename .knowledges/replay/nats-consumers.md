@@ -6,10 +6,10 @@ tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, 
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:83fc127159f51322, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:2021416b81f1b9be, revision: 2075478}
   - {resource: replay/nats_worker.go, digest: sha256:bf48408a79a45d07, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:cfad0fc1a6e0f1f9, revision: 2075478}
-  - {resource: types/replay_consumer_metrics.go, digest: sha256:ffd3e4229cffda4f, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:691b8c68afae63c5, revision: 2075478}
+  - {resource: types/replay_consumer_metrics.go, digest: sha256:8613348a58915b6e, revision: 2075478}
 ---
 
 # What it does

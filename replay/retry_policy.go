@@ -136,6 +136,7 @@ func DefaultReplayClassifier(err error) ReplayDisposition {
 // Run one policy on a stream, and stop every worker on it before changing the policy:
 // under a limit a RetryBounded process wrote, the server stops delivering a message a RetryWhileRetained worker still means to retry.
 // A NATS worker logs an Error line when a consumer it has written holds another limit than its own.
+// That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
 //
 // Parameters:
 //   - p: The policy to apply
