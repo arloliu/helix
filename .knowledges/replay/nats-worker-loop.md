@@ -6,10 +6,10 @@ tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lea
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:1d8bc464fec06230, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:12072d78e59c429e, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:847826451a57fd91, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:fa00f5c6cf6331f9, revision: 2075478}
   - {resource: replay/worker.go, digest: sha256:03bf998bf7300992, revision: 2075478}
-  - {resource: replay/validation.go, digest: sha256:c2a3d39c03779e34, revision: 2075478}
+  - {resource: replay/validation.go, digest: sha256:c187cd7d5d6ad39d, revision: 2075478}
 ---
 
 # What it does
@@ -147,7 +147,9 @@ It has two.
 a depth of zero also resets the cluster's oldest-age gauge, which nothing else resets:
 the fetch loop sets that gauge when it takes a message and leaves it alone on an empty fetch and on a gated pass.
 The same read then releases the dead-letter counts below the stream's first sequence
-([NATS poison budget](/replay/nats-poison-budget.md)).
+([NATS poison budget](/replay/nats-poison-budget.md)),
+and, for a bound replayer only, checks the stream configuration its reply carries again and logs a change in the result
+([NATS stream ownership](/replay/nats-stream-ownership.md)).
 `checkConsumers` runs on the pass at start and then on the first pass that finds `consumerCheckInterval` elapsed on the clock
 since the check before it began;
 it reads the cluster's two consumers, each under five seconds, reports what it read to the consumer gauges,
@@ -200,7 +202,8 @@ has written them with unlimited deliveries.
 - A fetch that was sent is read to its end; nothing the client received is dropped because the worker is stopping.
 - `errSuspectedFetchStall` is returned only for the worker's form, and only when nothing at all was delivered.
 - The exported `Dequeue` and `DequeueByPriority` keep the one-second form; only `pull` passes a wait.
-- The depth gauge is set, the age gauge is reset, and dead-letter counts are released, only by a read that succeeds.
+- The depth gauge is set, the age gauge is reset, dead-letter counts are released, and a bound stream is checked again,
+  only by a read that succeeds.
 - A fetch that fails after the stop channel has closed is not logged as a dequeue failure.
 - No pull request leaves `fetchReplayMessages` asking for more than a positive local `MaxRequestBatch`.
 - The cap is applied in `fetchReplayMessages` only; no constructor clamps `BatchSize`.
@@ -269,7 +272,7 @@ has written them with unlimited deliveries.
 - lease creation and the `AckWait` warning: `replay/nats_worker.go` → `newNATSWorkerWithConfig`, `recommendedWorkerAckWait`
 - gate hold: `replay/nats_worker.go` → `(*natsBackend).holdWhileGated`
 - housekeeping loop and its join: `replay/nats_worker.go` → `(*natsBackend).start`, `(*natsBackend).housekeep`,
-  `(*natsBackend).housekeepingPass`, `(*natsBackend).reportDepth`
+  `(*natsBackend).housekeepingPass`, `(*natsBackend).reportDepth`, `(*natsBackend).checkBoundStream`
 - tick seam: `replay/nats_worker.go` → `(*natsBackend).ticker`, `natsLoop`, `natsHousekeepingLoop`, `natsLeaseLoop`
 - stop check: `replay/nats_worker.go` → `(*natsBackend).stopping`; `replay/worker.go` → `stopContext`
 - stream-info mutex: `replay/nats.go` → `(*NATSReplayer).streamInfo`, `(*NATSReplayer).PendingByCluster`

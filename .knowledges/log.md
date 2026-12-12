@@ -194,3 +194,13 @@
   Every other entry that cites `replay/nats.go`, `replay/nats_worker.go`, `replay/worker.go` or `mirror_dispatch.go`
   refreshes that digest only;
   the edits are the claim and doc comments, which those entries do not describe.
+
+## 2026-12-13
+* **Creation**: [NATS stream ownership](/replay/nats-stream-ownership.md) records what `NewNATSReplayer` sends in managed and in bound mode,
+  the checks a bound stream must pass, the settings a bound replayer copies once from the lookup,
+  the expected-stream header on a bound publish, and the state and lock of a worker's later check.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) adds that the depth read checks a bound stream again,
+  only after a read that succeeds.
+  Every other entry that cites `replay/nats.go`, `replay/nats_worker.go`, `replay/validation.go` or `wiring.go` refreshes that digest only;
+  the edits are the bound mode, the depth read returning the stream info it read, and the wording of the stream warnings for a bound replayer,
+  which those entries do not describe.

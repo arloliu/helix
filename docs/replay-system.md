@@ -115,6 +115,8 @@ and prioritizes convergence of recent data, but it means the replay recovery
 window is finite. Use `WithRejectNewOnLimit()` for backpressure-first behavior
 that preserves already-admitted replay messages and fails new enqueue attempts
 when the stream is full.
+On a stream an administrator owns, the limits and the discard policy are the administrator's;
+see [Bind to a Stream an Administrator Owns](#14-bind-to-a-stream-an-administrator-owns).
 
 ### Replay Worker (Consumer)
 
@@ -352,7 +354,8 @@ func main() {
     sessionA := createSession("cluster-a.example.com")
     sessionB := createSession("cluster-b.example.com")
 
-    // Create NATS replayer (durable)
+    // Create NATS replayer (durable); it creates or updates the stream with these limits.
+    // For a stream an administrator owns, see Best Practices 14 instead.
     replayer, err := replay.NewNATSReplayer(js,
         replay.WithStreamName("helix-replay"),
         replay.WithSubjectPrefix("helix.replay"),
@@ -610,6 +613,10 @@ and the service's own `WithReplayGate`:
 the degraded state lives in the application pods that perform the live writes, and does not reach this process.
 Messages held for a gated cluster stay in the stream, subject to `MaxAge` and the stream limits.
 
+On a stream an administrator owns, the application pods and the replay service all bind,
+and only the replay service runs a worker, so only it reports a later change of the stream;
+see [Bind to a Stream an Administrator Owns](#14-bind-to-a-stream-an-administrator-owns).
+
 **When to use:**
 - Production deployments
 - Multi-tenant or high-throughput systems
@@ -745,6 +752,8 @@ Each occurrence is bounded by `WithMaxAttempts`, and the effect lasts as long as
 a stopped worker cannot be started again, and a new worker starts with no counts.
 
 Stop every worker on the stream before its sequence history is replaced, and build new workers afterwards.
+The rule holds for an administrator who replaces a stream that replayers bind to,
+see [Bind to a Stream an Administrator Owns](#14-bind-to-a-stream-an-administrator-owns).
 Replacing the workers afterwards ends the effect, but does not bring back a message already given up.
 
 #### Failing messages and the consumer's pending limit
@@ -881,7 +890,8 @@ so a backlog of rejected statements holds capacity just as an outage backlog doe
 Once the memory queue is full, new admissions fail with `ErrReplayQueueFull`;
 the client logs each one at `Error`, counts it in `{prefix}_replay_dropped_total{cluster}`, and emits a `replay_dropped` event.
 Under its default `DiscardOld` policy, a full NATS stream evicts its oldest messages instead,
-unless `WithRejectNewOnLimit()` is set.
+unless `WithRejectNewOnLimit()` is set,
+or, on a stream an administrator owns, the administrator has set its discard policy to new.
 Once backoff reaches `MaxRetryDelay` (default 30 s), each waiting payload is retried at that interval,
 so 10,000 of them, the default memory capacity, cost about 333 failing attempts a second,
 each logged at `Warn`.
@@ -1067,6 +1077,7 @@ client-side timestamp, so storing one of them is correct.
 | `WithAckWait(d)` | 30s | Time before an unacknowledged message is redelivered. A worker keeps what it has fetched marked in progress, so this need not cover the time a batch takes; 2s or more is recommended for a worker. Set the same value in every process that shares the stream, see below |
 | `WithMaxDeliver(n)` | 5 | Max delivery attempts before a message is dropped under `RetryBounded`. A `RetryWhileRetained` worker makes the replayer write its consumers with unlimited deliveries instead; until one is built on the replayer, the value is the limit of every consumer it writes. Set the same value in every process that shares the stream, see below |
 | `WithOnCorruptMessage(fn)` | nil | Callback invoked with the decode error for each delivery that cannot be decoded, after the replayer has sent a `Term` for it or failed to; it can run more than once for one message. A worker calls it inside the fetch, before the batch is handed over, so a callback that blocks delays the whole batch and can let its messages be redelivered |
+| `WithBindExistingStream()` | off | Use the stream an administrator created under the `WithStreamName` name, after checking it, instead of creating or updating it; the replayer never creates, updates or deletes that stream. `WithMaxAge`, `WithMaxMsgs`, `WithMaxBytes`, `WithDiscardPolicy`, `WithRejectNewOnLimit`, `WithReplicas` and `WithDuplicateWindow` are refused with it unless they keep their default, see [Bind to a Stream an Administrator Owns](#14-bind-to-a-stream-an-administrator-owns) |
 
 Every process that shares a stream must set the same `WithMaxRequestBatch`.
 The server enforces the limit stored on the shared consumers, which another process may have written,
@@ -1350,6 +1361,10 @@ replay.NewNATSReplayer(js,
 
 In either mode, `MaxAge` still bounds replay durability by time.
 
+A replayer bound to a stream an administrator owns takes the stream's retention and discard policy as they are,
+and refuses these options unless they keep their default;
+see [Bind to a Stream an Administrator Owns](#14-bind-to-a-stream-an-administrator-owns).
+
 ### 7. Handle Poison Messages
 
 Both backends bound poison messages and report the payloads they give up on via the
@@ -1615,6 +1630,9 @@ Two deployments sharing one JetStream server must use distinct
 workers replay the other's writes against their own clusters.
 Nothing in the payload identifies the deployment, so this isolation is a
 configuration rule, not something the worker can check.
+A bound replayer checks that its stream's subjects cover its own prefix,
+not that no other deployment uses the same stream;
+see [Bind to a Stream an Administrator Owns](#14-bind-to-a-stream-an-administrator-owns).
 
 ### 11. Backlog Follows the Cluster Slot
 
@@ -1690,6 +1708,7 @@ Without that permission each read gets no reply and waits its full 5 seconds, so
 that cluster's `{prefix}_replay_queue_depth` gauge is not refreshed during it,
 and the NATS client reports a permissions violation for each request.
 A read that fails is logged at `Debug`, and nothing is compared.
+[Bind to a Stream an Administrator Owns](#14-bind-to-a-stream-an-administrator-owns) lists every permission a process needs on a stream an administrator owns.
 
 Two `RetryWhileRetained` workers built on one replayer do not get a redelivery schedule each.
 The replayer holds one schedule, that of the worker built last, whether or not that worker was started,
@@ -1720,6 +1739,190 @@ So the failure can appear long after the change.
 Neither the line the consumer check logs nor the mismatch gauge reports it.
 To recover, delete the consumer and let a worker create it again;
 [Messages Stay in the Stream and Are Never Delivered](#messages-stay-in-the-stream-and-are-never-delivered) says what deleting a consumer does.
+
+### 14. Bind to a Stream an Administrator Owns
+
+By default `NewNATSReplayer` creates its stream, or updates it when it exists,
+with the subjects `{prefix}.*.*` and the limits its options give, defaults included, on every start.
+Where an administrator owns the stream and Helix must not change it, bind to it instead:
+
+```go
+replayer, err := replay.NewNATSReplayer(js,
+    replay.WithBindExistingStream(),
+    replay.WithStreamName("orders-replay"),     // the administrator's stream
+    replay.WithSubjectPrefix("orders.replay"),  // its subjects cover orders.replay.{high,low}.{A,B}
+)
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+The replayer looks the stream up by its name, `WithStreamName` or the default `helix-replay`, and checks it.
+It never creates, updates or deletes the stream, whether the lookup and the checks succeed or fail.
+The lookup runs under the constructor's 10-second deadline.
+Helix still creates and updates its own durable consumers on the stream, `helix-worker-{high,low}-{A,B}`,
+exactly as it does on a stream it manages;
+[One Configuration per Stream](#12-one-configuration-per-stream) and [Do Not Edit the Worker's Consumers](#13-do-not-edit-the-workers-consumers) apply unchanged.
+
+The stream's limits are the administrator's.
+`WithMaxAge`, `WithMaxMsgs`, `WithMaxBytes`, `WithReplicas`, `WithDiscardPolicy`, `WithRejectNewOnLimit` and `WithDuplicateWindow`
+are each refused together with `WithBindExistingStream`, as a `*types.OptionError` before any request is sent,
+unless they leave their default value.
+A process that passes those options from its own configuration stops passing them when it binds.
+
+#### The administrator's checklist
+
+`NewNATSReplayer` refuses the stream unless it meets every condition below,
+and its error lists every condition the stream fails.
+
+| The stream | What goes wrong without it |
+|------------|----------------------------|
+| Exists under the configured name | `NewNATSReplayer` returns an error wrapping `jetstream.ErrStreamNotFound`. A bound replayer never creates a stream |
+| Has work-queue retention | The replayer treats the stream as a work queue: the queue depth counts the messages under the replay subjects as the backlog, which holds while an acknowledged message leaves the stream. Under interest retention a message published while no consumer exists is discarded at once, and one message can be delivered to two consumers |
+| Has subjects that cover `{prefix}.high.A`, `{prefix}.high.B`, `{prefix}.low.A` and `{prefix}.low.B` | The publish to a subject the stream does not hold fails, while creating that subject's consumer and reading its depth succeed and report nothing, so nothing else shows the gap |
+| Has no subject transform whose source is empty or matches one of those subjects | The enqueue succeeds, but the message is stored under another subject: the cluster's queue depth reads 0 and the worker's fetch gets nothing, while the stream holds the message |
+| Is not sealed | Every enqueue fails |
+| Is not a mirror | A mirror cannot hold subjects, so it cannot take the replay publishes. A bound replayer's publish names the mirror and is refused; one that named no stream would go to whichever stream holds the subjects, such as the mirror's origin |
+| Has no-ack off | The enqueue stores the message and then returns a deadline error, so the caller sees a failure for a message the stream holds |
+| Sets no consumer inactivity threshold in its consumer limits | The worker's durable consumers inherit it, and the server deletes a consumer that stays idle that long, and with it the delivery count of every message |
+| Sets no subject delete marker TTL | An expiry can leave a marker message under the replay subject; it is counted in the queue depth, and the worker terminates it as a message that cannot be decoded |
+
+The checks read only the stream's configuration from the lookup's reply; they send no other request.
+
+Helix does not check these settings, and the administrator decides them:
+
+- the storage type;
+  memory storage keeps the messages in the server's memory only, so a restart loses a single-replica memory stream's backlog;
+- the number of replicas;
+- the age, message and byte limits, and the discard policy,
+  which decides whether a stream at a limit refuses new messages or removes the oldest;
+- the duplicate window, see [Message ids](#message-ids);
+- the message-size and per-subject limits;
+- other subjects on the same stream.
+  The queue depth of a cluster counts every subject that matches `{prefix}.*.{cluster}`,
+  and `WithEvictionWatch` counts messages that left the stream under any of its subjects.
+
+These fail at first use, as they would on a stream Helix manages, and are not checked when the replayer is built:
+
+- a consumer the stream refuses to create;
+- a missing or revoked permission, see [Permissions](#permissions) below;
+- the stream deleted after the replayer was built; a bound replayer never creates it again.
+
+A consumer read that fails withdraws that consumer's gauges,
+a depth read that fails leaves the depth and age gauges at their last value,
+and an eviction read that fails skips that report.
+
+#### What the expected-stream header costs
+
+Every publish of a bound replayer names its stream in a `Nats-Expected-Stream` header.
+When another stream holds the subject now, the server refuses the publish with "expected stream does not match"
+instead of storing the message in that other stream.
+A replayer that does not bind sends no such header, and its publish goes to whichever stream holds the subject.
+
+The header is stored with every message of a bound replayer.
+Measured on nats-server 2.14.3 with the default stream name `helix-replay`,
+it adds 52 bytes to a message that carries no other header,
+which is a non-idempotent payload's,
+and 36 bytes to one that already carries a message id,
+which is an idempotent payload's (see [Message ids](#message-ids)).
+It grows with the stream name.
+It counts toward the stream's message-size limit and toward its byte limit:
+
+- A message that fits the message-size limit without the header is refused with it, with "message size exceeds maximum allowed".
+  This was observed on a stream with the discard policy old.
+- In a stream with room left for exactly one more message without the header,
+  the publish is refused with "maximum bytes exceeded" under the discard policy new,
+  and is stored under the discard policy old, which removes the oldest message to make room.
+
+So a bound stream refuses or evicts slightly earlier than the same messages would without the header.
+
+#### Permissions
+
+An account that runs a bound replayer and its worker on stream `<stream>`, with subject prefix `<prefix>`,
+needs permission to publish to these subjects:
+
+| Subject | What it is for |
+|---------|----------------|
+| `$JS.API.STREAM.INFO.<stream>` | The lookup when the replayer is built, the worker's depth read, and `WithEvictionWatch` |
+| `<prefix>.*.*` | The publishes |
+| `$JS.API.CONSUMER.CREATE.<stream>.>` | Writing the worker's consumers |
+| `$JS.API.CONSUMER.INFO.<stream>.>` | The worker's consumer check |
+| `$JS.API.CONSUMER.MSG.NEXT.<stream>.>` | Fetching |
+| `$JS.ACK.<stream>.>` | Acknowledgements, negative acknowledgements and in-progress marks |
+
+and to subscribe to `_INBOX.>`, where the replies to its requests and its fetches arrive.
+With exactly these, a bound replayer and its worker were built, published,
+and drained the stream, a failed attempt included,
+with no permission violation, on nats-server 2.14.3.
+
+Grant the consumer information as well.
+Without it the worker still drains the stream, but it exports no consumer gauges,
+and the depth gauge refreshes late, because the reads of the consumer check wait out their deadlines first
+(see [One Configuration per Stream](#12-one-configuration-per-stream)).
+
+An account denied the stream's information cannot be told from a server that does not answer:
+`NewNATSReplayer` fails when its 10-second deadline expires,
+and its error says that an account without permission to read the stream fails the same way as an unreachable server.
+
+#### What binding cannot promise
+
+The checklist is checked when the replayer is built, and the administrator can change the stream at any time afterwards.
+A running worker on a bound replayer checks the same conditions again on each successful depth read, about once a second.
+When the stream starts failing them, or fails them differently, it logs at `Error`:
+
+```text
+replay stream no longer meets the conditions of a bound stream; the worker changes nothing
+    stream=orders-replay violations="..."
+```
+
+When the stream meets them again, it logs once at `Info`:
+
+```text
+replay stream meets the conditions of a bound stream again
+    stream=orders-replay
+```
+
+The worker stops nothing and changes nothing.
+A process without a worker, one that only publishes, reports nothing.
+A depth read that fails checks nothing, so a deleted stream or a revoked permission shows up as the failed read,
+logged at `Debug`, not as this line.
+A change of the limits, the discard policy, the replicas or the duplicate window passes the checks and is not logged.
+
+#### Roll out to every process on the stream
+
+Binding protects the stream only once every process that builds a replayer on it binds,
+processes that only publish and processes on releases without `WithBindExistingStream` included.
+On every start, `NewNATSReplayer` in a process that does not bind:
+
+- replaces the stream's subjects with `{prefix}.*.*`, whatever they were;
+- rewrites the age, message and byte limits, the replicas, the discard policy and the duplicate window
+  with its own options or their defaults;
+- resets settings Helix never sets to the server's defaults:
+  the message-size and per-subject limits, the metadata, direct get, compression,
+  the consumer limits and the maximum number of consumers;
+- replaces the stream's description with Helix's own;
+- under the discard policy old, removes backlog at once when it lowers a limit below what the stream holds,
+  as observed for the message limit.
+
+A bound process cannot tell this happened.
+Its worker logs only a change that makes the stream fail the checklist.
+
+#### `Config()` and the client's warnings
+
+On success `Config()` returns the stream's own `MaxAge`, `MaxMsgs`, `MaxBytes`, `Replicas`, `DiscardPolicy` and `DuplicateWindow`,
+as the server reported them when the replayer was built:
+-1 for no message or byte limit,
+and for a duplicate window left at zero the one the server chose, two minutes unless `MaxAge` or the account's limit is shorter.
+They are read once, so they are out of date after the administrator changes the stream.
+
+`NewCQLClient` reads those values for its two startup warnings about a replayer passed with `WithReplayer` or as the mirror replayer,
+and words them for a stream it does not own.
+With a single replica it logs at `Warn`
+"replay stream has a single replica; losing that node loses the whole replay backlog",
+with the fix "the stream's administrator raises its replicas".
+With the discard policy old it logs
+"replay stream evicts the oldest unreplayed messages when its message or byte limit is reached",
+with the fix "the stream's administrator sets its discard policy to new".
 
 ## Troubleshooting
 

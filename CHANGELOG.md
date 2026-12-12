@@ -63,6 +63,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The eight methods are the whole interface:
   a hand-written collector receives the gauges once it implements all eight.
   See [Monitor Replay Queue Depth](docs/replay-system.md#5-monitor-replay-queue-depth).
+- **`replay.WithBindExistingStream`** and the field it sets, **`replay.NATSReplayerConfig.BindExistingStream`**:
+  `NewNATSReplayer` uses a stream an administrator has created, named by `WithStreamName` or the default,
+  instead of creating or updating its own.
+  It looks the stream up and checks it, and never creates, updates or deletes it, whether it succeeds or fails.
+  It fails for a missing stream, with an error wrapping `jetstream.ErrStreamNotFound`,
+  for a stream whose information it cannot read,
+  and for a stream that is not a work queue for the replay subjects:
+  retention other than work-queue, subjects that do not cover `{prefix}.{high,low}.{A,B}`,
+  a subject transform of those subjects, a sealed, mirror or no-ack stream,
+  a consumer inactivity threshold, or subject delete markers.
+  The stream's limits are the administrator's:
+  `WithMaxAge`, `WithMaxMsgs`, `WithMaxBytes`, `WithReplicas`, `WithDiscardPolicy`, `WithRejectNewOnLimit` and `WithDuplicateWindow`
+  are refused with it unless they keep their default,
+  and `Config()` reports the stream's values, read once when the replayer is built.
+  Every publish of a bound replayer names its stream in a header,
+  so the server refuses a message whose subject another stream holds now;
+  the header is stored with the message and counts toward the stream's message-size and byte limits.
+  A worker on a bound replayer checks the stream again on each successful depth read,
+  logs an error when the stream starts failing them or fails them differently,
+  and an info line when it meets them again; it changes nothing.
+  Binding does not bind the worker's consumers, which Helix still creates and updates on the stream,
+  and it protects the stream only once every process on it binds:
+  a process that does not bind still rewrites the stream's subjects and limits on every start.
+  A replayer without the option behaves as before.
+  See [Bind to a Stream an Administrator Owns](docs/replay-system.md#14-bind-to-a-stream-an-administrator-owns).
 
 ### Changed
 
