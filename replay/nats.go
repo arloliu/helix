@@ -501,7 +501,15 @@ func WithOnCorruptMessage(fn func(err error)) NATSReplayerOption {
 //
 // [NewNATSReplayer] looks the stream up by its name, [WithStreamName] or the default,
 // and never creates, updates or deletes it, whether the lookup succeeds or fails.
-// It fails when the stream does not exist or its information cannot be read.
+// It fails when the stream does not exist, when its information cannot be read,
+// and when its configuration does not suit a replay queue:
+// a retention other than work-queue, subjects that do not cover "{prefix}.{high,low}.{A,B}",
+// a subject transform of those subjects, a sealed, mirror or no-ack stream,
+// a consumer inactivity threshold or subject delete markers.
+// The error lists every condition the stream fails.
+//
+// Every publish of a bound replayer names the stream it expects,
+// so the server refuses a message whose subject another stream holds now; see [NATSReplayer.Enqueue].
 //
 // The stream's limits belong to the administrator,
 // so [WithMaxAge], [WithMaxMsgs], [WithMaxBytes], [WithReplicas], [WithDiscardPolicy], [WithRejectNewOnLimit] and [WithDuplicateWindow]
@@ -667,6 +675,11 @@ func newNATSReplayMessage(payload types.ReplayPayload) (natsReplayMessage, error
 // The message is published with subject "{prefix}.{priority}.{cluster}".
 // JetStream provides at-least-once delivery guarantees.
 //
+// A replayer built with [WithBindExistingStream] names its stream in every publish,
+// so the server refuses the message when another stream holds the subject.
+// The header that carries the name is stored with the message,
+// so it counts against the stream's message-size and byte limits.
+//
 // Parameters:
 //   - ctx: Context for cancellation and timeout
 //   - payload: The write operation to replay
@@ -712,6 +725,11 @@ func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload)
 	var opts []jetstream.PublishOpt
 	if id := msg.messageID(); id != "" {
 		opts = append(opts, jetstream.WithMsgID(id))
+	}
+	// A bound replayer does not own the subjects: the server refuses the publish
+	// rather than store it in whichever stream holds them now.
+	if n.config.BindExistingStream {
+		opts = append(opts, jetstream.WithExpectStream(n.config.StreamName))
 	}
 
 	// Publish with timeout
