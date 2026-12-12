@@ -816,6 +816,10 @@ func WithMirrorPublisher(publisher Replayer, opts ...mirror.Option) Option {
 //     pair). For migration the mirror destination is often newer and
 //     less elastic — consider [replay.WithMaxAttempts] and lower
 //     concurrency via the appropriate [replay.WorkerOption].
+//   - With [replay.NATSReplayer] the auto-built worker runs [replay.RetryWhileRetained]
+//     unless workerOpts set [replay.WithRetryPolicy],
+//     and the replayer refuses it when a worker of the other policy was built on it first:
+//     [NewCQLClient] then returns that error as "start mirror replay worker: ...".
 //
 // Has no effect if [WithMirror] is not also configured; [NewCQLClient]
 // logs a warning in that case.

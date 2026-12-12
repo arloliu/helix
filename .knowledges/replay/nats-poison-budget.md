@@ -6,8 +6,8 @@ tags: [replay, nats, worker, retained, poison-budget, dead-letter, depth-read, e
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:0c49705eeb310858, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:41ec7ff618bdbff5, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:1d8bc464fec06230, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:12072d78e59c429e, revision: 2075478}
   - {resource: replay/eviction_watch.go, digest: sha256:2cc2d58c05702593, revision: 2075478}
 ---
 

@@ -183,3 +183,14 @@
   and that a test replayer built as a struct literal needs a fake stream to go through them or the exported dequeue methods.
   Every other entry that cites `replay/nats.go`, `replay/nats_worker.go`, `replay/worker.go` or `replay/validation.go` refreshes that digest only;
   the edits are those checks and the guard on `Worker.SetClusterNames`, which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) adds the retry-policy claim:
+  the first NATS worker built on a replayer fixes its retry policy in `retryPolicy`, by one compare-and-swap,
+  both constructors claim it last, once every other check has passed,
+  and a worker of the other policy is refused with an option error on `WithRetryPolicy`
+  before it installs the corrupt-message observer or the redelivery schedule;
+  nothing resets the policy, and manual dequeue claims nothing.
+  [NATS worker loop](/replay/nats-worker-loop.md) records why a `RetryBounded` worker still counts a drop whose `Term` was lost:
+  its replayer refuses a `RetryWhileRetained` worker, so only a worker on another replayer can lift the limit.
+  Every other entry that cites `replay/nats.go`, `replay/nats_worker.go`, `replay/worker.go` or `mirror_dispatch.go`
+  refreshes that digest only;
+  the edits are the claim and doc comments, which those entries do not describe.

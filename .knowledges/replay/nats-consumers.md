@@ -1,14 +1,14 @@
 ---
 type: Mechanic
 title: NATS consumers
-description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, when a worker logs a consumer at its pending limit, which calls wait for a write, and what its lock and its closed flag each protect.
-tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, pending-limit-log, max-ack-pending, metrics, max-deliver, backoff, retained-delivery, lock, closed-flag, close, enqueue]
+description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, how the first worker built fixes the replayer's retry policy, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, when a worker logs a consumer at its pending limit, which calls wait for a write, and what its lock and its closed flag each protect.
+tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, pending-limit-log, max-ack-pending, metrics, max-deliver, backoff, retained-delivery, retry-policy, lock, closed-flag, close, enqueue]
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:41ec7ff618bdbff5, revision: 2075478}
-  - {resource: replay/nats_worker.go, digest: sha256:0c49705eeb310858, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:14af04f5b6dd75c2, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:12072d78e59c429e, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:1d8bc464fec06230, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:03bf998bf7300992, revision: 2075478}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:8613348a58915b6e, revision: 2075478}
 ---
 
@@ -53,6 +53,8 @@ and `MaxDeliver`, `MaxAckPending`, `MaxRequestBatch` and `AckWait` from the repl
 While `redeliveryBackoff` is set, it carries `MaxDeliver` -1 in place of the configured value,
 and that schedule as `BackOff`.
 While it is not set, a non-positive `MaxDeliver` is refused with an error and nothing is sent.
+Which of the two a replayer writes follows the retry policy its first worker fixed (see the claim below),
+so a replayer never writes both for workers of both policies.
 A replayer writes a durable on a cache miss and at no other time, which makes three occasions:
 its first fetch from the durable, the fetch after `invalidateConsumer` dropped the handle,
 and the fetch after `enableRetainedDelivery` dropped all of them.
@@ -75,6 +77,24 @@ with a finite delivery limit or with another worker's schedule:
 the next fetch from it misses the cache and writes it again.
 The hook itself sends nothing, so until that fetch the durable keeps what it last received.
 Nothing sets `redeliveryBackoff` back to nil.
+
+**The retry-policy claim.**
+`retryPolicy`, an atomic integer on the replayer, holds the policy of the first NATS worker built on it:
+0 until then, 1 for `RetryBounded`, 2 for `RetryWhileRetained`.
+`claimRetryPolicy` stores the worker's policy with one compare-and-swap from 0,
+and passes a worker whose policy is the one stored;
+any other worker gets a `types.OptionError` on `WithRetryPolicy` that names the stored policy.
+Both constructors call it last, once every other check has passed:
+`NewNATSWorkerChecked` returns its error,
+and `NewNATSWorker` keeps it as the error for `Start`,
+so a refused worker calls neither `setCorruptObserver` nor `enableRetainedDelivery`.
+A construction refused for another reason never reaches the claim and fixes nothing.
+`NewNATSWorker` claims the policy the worker will run, an invalid value having been replaced by the default before.
+The claim takes no lock, and nothing resets the value: not `Stop`, not `Close`, not a worker that is discarded.
+So `redeliveryBackoff` is never set on a replayer whose first worker ran `RetryBounded`.
+Manual `Dequeue` and `DequeueByPriority` claim nothing:
+a consumer they create before a `RetryWhileRetained` worker is built carries the finite limit until its next write,
+and every message carries the configured `MaxDeliver` in `ReplayMessage.MaxDeliver`, whatever the consumer allows.
 
 **The consumer check.**
 `checkConsumers` is the second step of a NATS worker's housekeeping pass
@@ -202,7 +222,9 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - `infoMu` is never taken while `mu` is held.
 - Every `CreateOrUpdateConsumer` request carries what `consumerConfig` returned under the same hold of the write lock.
 - `enableRetainedDelivery` empties the cache map and never replaces it, so the cache of a closed replayer stays nil.
-- `redeliveryBackoff` is only ever replaced by another schedule.
+- `redeliveryBackoff` is only ever replaced by another schedule, and is never set on a replayer whose first worker ran `RetryBounded`.
+- `retryPolicy` goes from 0 to a policy once, by compare-and-swap, and never changes after.
+- A worker refused by the claim installs neither the corrupt-message observer nor the redelivery schedule.
 - The consumer check sends consumer-info requests and nothing else, and never writes the cache.
 - A durable is compared only when the cache held the same handle for it before and after the read.
 - Every check makes exactly one call, a set or a clear, for each of the four gauges of each durable it covers.
@@ -226,6 +248,12 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
   the durable of a manual `Dequeue` keeps its finite limit until the next manual `Dequeue`.
 - Two `RetryWhileRetained` workers with different `MaxRetryDelay` on one replayer do not each get their schedule:
   every consumer of the replayer is written with the schedule of the worker built last.
+- A worker of the other retry policy is refused even when the first worker was never started or has stopped;
+  only a new replayer takes another policy.
+- The claim is local to one replayer: a worker of the other policy on another replayer of the same stream,
+  in this process or another, is refused nothing, and only the consumer check reports the limit it writes.
+- The worker `WithMirrorReplayer` builds runs `RetryWhileRetained` unless its options say otherwise,
+  so a `RetryBounded` worker on the same replayer, built before or after the client, makes either `NewCQLClient` or that worker fail.
 - Each `RetryWhileRetained` worker built on a replayer costs one more write per durable the replayer fetches from.
 - On a schedule of more than one step the server brings a delayed NAK back later than the NAK asked.
   With `AckWait` 1s and the schedule `[1s 2s]`,

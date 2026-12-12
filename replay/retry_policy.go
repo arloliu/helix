@@ -67,7 +67,8 @@ const (
 	// which takes the total to between 2 and 3 seconds for a message alone in its queue.
 	// Either way a payload only survives an outage of a few seconds.
 	//
-	// On NATS every worker on a stream must run the same policy; see [WithRetryPolicy].
+	// On NATS every worker on a stream must run the same policy,
+	// and a replayer refuses a worker of the other policy once its first worker is built; see [WithRetryPolicy].
 	RetryBounded ReplayRetryPolicy = iota
 
 	// RetryWhileRetained is the default: a payload is retried for as long as
@@ -84,7 +85,8 @@ const (
 	// Building a NATS worker under this policy makes its replayer write its consumers with unlimited deliveries,
 	// each at the next fetch from it,
 	// and the worker asks the server to redeliver a failed message after the backoff delay.
-	// Every worker on a stream must run the same policy; see [WithRetryPolicy].
+	// Every worker on a stream must run the same policy,
+	// and a replayer refuses a worker of the other policy once its first worker is built; see [WithRetryPolicy].
 	RetryWhileRetained
 )
 
@@ -137,6 +139,15 @@ func DefaultReplayClassifier(err error) ReplayDisposition {
 // under a limit a RetryBounded process wrote, the server stops delivering a message a RetryWhileRetained worker still means to retry.
 // A NATS worker logs an Error line when a consumer it has written holds another limit than its own.
 // That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
+//
+// Within one process a [NATSReplayer] enforces one policy:
+// the first NATS worker built on it fixes the policy, whether or not that worker is ever started,
+// and nothing resets it, neither stopping the worker nor closing the replayer.
+// A later worker with the other policy is refused:
+// [NewNATSWorkerChecked] returns a [types.OptionError] on WithRetryPolicy,
+// and [NewNATSWorker] keeps that error for [Worker.Start].
+// A refused worker changes nothing on the replayer.
+// To change the policy in one process, stop every worker and build a new replayer.
 //
 // Parameters:
 //   - p: The policy to apply
