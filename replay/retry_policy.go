@@ -62,9 +62,10 @@ const (
 	// or MaxDeliver deliveries on the NATS worker, then drops it through
 	// OnDrop. It was the default before RetryWhileRetained existed and is
 	// kept for callers that prefer a short, fixed retry buffer.
-	// With default settings the memory worker's backoff totals about 1.5
-	// seconds and the NATS worker redelivers without delay, so a payload only
-	// survives an outage of a few seconds.
+	// With default settings the backoff between a payload's attempts totals about 1.5 seconds on the memory worker.
+	// The NATS worker asks the server for the same delays, and each retry then waits for a fetch to deliver it,
+	// which takes the total to between 2 and 3 seconds for a message alone in its queue.
+	// Either way a payload only survives an outage of a few seconds.
 	RetryBounded ReplayRetryPolicy = iota
 
 	// RetryWhileRetained is the default: a payload is retried for as long as

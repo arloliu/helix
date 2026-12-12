@@ -15,7 +15,7 @@ sources:
   - {resource: batch.go, digest: sha256:a9366edcea826149, revision: 6d03193}
   - {resource: iter.go, digest: sha256:cb911e5593663158, revision: 6d03193}
   - {resource: iter_first_page.go, digest: sha256:0734e740a7a5ede1, revision: 6d03193}
-  - {resource: session_lifecycle.go, digest: sha256:c4e6e3070d1b4634, revision: 9416532}
+  - {resource: session_lifecycle.go, digest: sha256:c684f1f0570943c4, revision: 9416532}
   - {resource: scan_verified.go, digest: sha256:09cc1b2257b1f605, revision: d5ce724}
 ---
 

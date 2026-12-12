@@ -939,7 +939,7 @@ func TestFetch_TerminatesBatchAboveTheLimit(t *testing.T) {
 				workerObserver(cluster, seq, decodeErr, termErr)
 			})
 
-			got, err := replayer.fetchReplayMessages(t.Context(), types.ClusterA, "c", consumer, 10)
+			got, err := replayer.fetchReplayMessages(t.Context(), types.ClusterA, "c", consumer, 10, 0)
 			require.NoError(t, err)
 
 			require.Len(t, got, 1, "only the valid message is returned")
@@ -1030,4 +1030,294 @@ func TestNATSBackend_FetchedMessageIsUnmarkedUntilItsBatchIsHandedOver(t *testin
 			})
 		}
 	}
+}
+
+// TestNATSBackend_FetchInFlightIsReadToItsEndAcrossStop proves that a stop does not cut a fetch short on the worker's side:
+// the worker goes on reading the fetch until it ends, and then returns everything it carried to the server.
+// The fake batch is cooperative, so this says nothing about what the real client does with a delivery still in transit when it gives up.
+func TestNATSBackend_FetchInFlightIsReadToItsEndAcrossStop(t *testing.T) {
+	history := newEventHistory()
+	deliveries := make(chan jetstream.Msg) // unbuffered: a send returns once the fetch has read the message
+	consumer := &fakeFetchConsumer{batches: []jetstream.MessageBatch{&fakeMessageBatch{ch: deliveries}}}
+	cfg := newTestNATSBackendConfig()
+	b := &natsBackend{
+		replayer: newReplayerWithFakeConsumer(workerConsumerName("high", types.ClusterA), consumer),
+		config:   &cfg,
+		execute: func(_ context.Context, payload types.ReplayPayload) error {
+			history.events <- testEvent{kind: "execute", id: payloadTestID(t, payload)}
+
+			return nil
+		},
+		backoffWait: func(time.Duration) <-chan time.Time { return nil }, // never fires; the test stops the worker
+	}
+	stop, returned := runStart(t, b)
+	endFetch := sync.OnceFunc(func() { close(deliveries) })
+	t.Cleanup(endFetch) // registered after the join, so it runs before it
+
+	msgs := trackedMsgs(t, 3, history.events)
+	deliver := func(msg *fakeTrackedMsg) {
+		select {
+		case deliveries <- msg:
+		case <-time.After(eventTimeout):
+			t.Fatalf("the fetch did not read message %d", msg.id)
+		}
+	}
+	deliver(msgs[0])
+	deliver(msgs[1])
+	stop()
+	// An absence has no event to wait for: start must still be inside the fetch.
+	select {
+	case <-returned:
+		t.Fatal("start returned while the fetch was still open")
+	case <-time.After(100 * time.Millisecond):
+	}
+	deliver(msgs[2])
+	endFetch()
+
+	awaitClosed(t, returned, "start must return once the fetch has ended")
+	require.Equal(t,
+		[]testEvent{{kind: "nak", id: 0}, {kind: "nak", id: 1}, {kind: "nak", id: 2}},
+		history.complete(),
+		"every message the fetch carried goes back once, and none is executed after the stop",
+	)
+}
+
+// scriptedConsumer is a fake consumer that records each Fetch in a history it shares with the other consumers of a test,
+// and answers with what its script returns.
+// Only the one worker goroutine of a test fetches, and the test reads the history after joining it.
+type scriptedConsumer struct {
+	jetstream.Consumer
+	name    string
+	history *[]string // the consumer of every Fetch call of the test, in order
+	fetch   func() jetstream.MessageBatch
+}
+
+func (c *scriptedConsumer) Fetch(int, ...jetstream.FetchOpt) (jetstream.MessageBatch, error) {
+	*c.history = append(*c.history, c.name)
+
+	return c.fetch(), nil
+}
+
+// TestNATSBackend_StartsNoPullOnceTheStopHasBeenSeen proves the worker does not go on to the second fetch of a pass while it is stopping.
+// The first fetch of the pass is parked, the stop channel is closed, and only then does the fetch end, empty.
+// So the stop can be seen before the second pull is reached, whether or not the stop context has been cancelled by then.
+func TestNATSBackend_StartsNoPullOnceTheStopHasBeenSeen(t *testing.T) {
+	high, low := workerConsumerName("high", types.ClusterA), workerConsumerName("low", types.ClusterA)
+
+	tests := []struct {
+		name      string
+		configure func(cfg *WorkerConfig)
+		// warmUp makes the high queue yield one message first.
+		// start counts it, and with a ratio of one the next pass then asks the low queue first.
+		warmUp bool
+		parked string   // the consumer whose fetch parks
+		want   []string // every fetch of the test, the parked one last
+	}{
+		{name: "high first", configure: func(*WorkerConfig) {}, parked: high, want: []string{high}},
+		{name: "strict priority", configure: func(cfg *WorkerConfig) { cfg.StrictPriority = true }, parked: high, want: []string{high}},
+		{
+			name:      "low first",
+			configure: func(cfg *WorkerConfig) { cfg.HighPriorityRatio = 1 },
+			warmUp:    true, parked: low, want: []string{high, low},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var history []string
+			entered, release := make(chan struct{}), make(chan struct{})
+			letGo := sync.OnceFunc(func() { close(release) })
+			var park sync.Once
+			warmUp := tt.warmUp
+			script := func(name string) func() jetstream.MessageBatch {
+				return func() jetstream.MessageBatch {
+					if name == high && warmUp {
+						warmUp = false
+
+						return fakeBatchWithMessagesAndError(t, 1, nil)
+					}
+					if name == tt.parked {
+						park.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+
+					return trackedBatch() // an empty fetch
+				}
+			}
+			cfg := newTestNATSBackendConfig()
+			tt.configure(&cfg)
+			b := &natsBackend{
+				replayer: newReplayerWithFakeConsumers(map[string]jetstream.Consumer{
+					high: &scriptedConsumer{name: high, history: &history, fetch: script(high)},
+					low:  &scriptedConsumer{name: low, history: &history, fetch: script(low)},
+				}),
+				config:      &cfg,
+				execute:     succeed,
+				backoffWait: func(time.Duration) <-chan time.Time { return nil }, // never fires; the test stops the worker
+			}
+			stop, returned := runStart(t, b)
+			t.Cleanup(letGo) // registered after the join, so it runs before it
+
+			awaitClosed(t, entered, "the fetch never parked")
+			stop()
+			letGo()
+
+			awaitClosed(t, returned, "start must return once the parked fetch has ended")
+			require.Equal(t, tt.want, history, "no fetch follows the one that was in flight at the stop")
+		})
+	}
+
+	// The stop channel alone refuses a pull: the context is still live here.
+	t.Run("a pull with the stop channel closed", func(t *testing.T) {
+		var history []string
+		stopCh := make(chan struct{})
+		close(stopCh)
+		cfg := newTestNATSBackendConfig()
+		b := &natsBackend{
+			replayer: newReplayerWithFakeConsumers(map[string]jetstream.Consumer{
+				high: &scriptedConsumer{name: high, history: &history, fetch: func() jetstream.MessageBatch { return trackedBatch() }},
+			}),
+			config: &cfg,
+			stopCh: stopCh,
+		}
+
+		msgs, err := b.pull(t.Context(), types.ClusterA, types.PriorityHigh)
+
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, msgs)
+		require.Empty(t, history, "nothing is sent")
+	})
+
+	// The context alone refuses a fetch with a wait, because nothing could cancel it once it was sent.
+	t.Run("a fetch with a wait under a context that has ended", func(t *testing.T) {
+		var history []string
+		consumer := &scriptedConsumer{name: high, history: &history, fetch: func() jetstream.MessageBatch { return trackedBatch() }}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		msgs, err := newReplayerWithFakeConsumers(nil).fetchReplayMessages(ctx, types.ClusterA, high, consumer, 10, natsFetchWait)
+
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, msgs)
+		require.Empty(t, history, "nothing is sent")
+	})
+}
+
+// slowEndingConsumer answers a Fetch with a batch that yields msgs at once and ends after delay, with err as its error.
+// The delay stands for the time a client takes to end a fetch: it is the fake's latency, an input, and not a wait for state.
+// It starts when Fetch is called, so the fetch under test never measures less than the delay.
+type slowEndingConsumer struct {
+	jetstream.Consumer
+	delay   time.Duration
+	err     error
+	msgs    []jetstream.Msg
+	fetched chan struct{} // when set, closed by the first Fetch
+}
+
+func (c *slowEndingConsumer) Fetch(int, ...jetstream.FetchOpt) (jetstream.MessageBatch, error) {
+	if c.fetched != nil {
+		close(c.fetched)
+	}
+	ch := make(chan jetstream.Msg, len(c.msgs))
+	for _, msg := range c.msgs {
+		ch <- msg
+	}
+	time.AfterFunc(c.delay, func() { close(ch) })
+
+	return &fakeMessageBatch{ch: ch, err: c.err}, nil
+}
+
+// TestFetch_ReportsASuspectedStallOnlyWhenNothingArrivedAtAll proves the rule a fetch with a wait applies when it ends:
+// the fetch is a suspected stall when it delivered nothing, the client reported no error,
+// and it lasted at least a second past the wait, which is when the client gives up on a server that says nothing.
+// The wait here is 1ms, so that second is the whole threshold.
+// A status that is only late ends a fetch the same way; the rule cannot tell the two apart.
+func TestFetch_ReportsASuspectedStallOnlyWhenNothingArrivedAtAll(t *testing.T) {
+	t.Parallel()
+
+	const pastTheThreshold = natsFetchSilence + 50*time.Millisecond
+	natsMsg := makeSimpleNATSMsg(t, "INSERT")
+	valid, err := natsMsg.MarshalMsg(nil)
+	require.NoError(t, err)
+	errClient := errors.New("the client's own error")
+
+	tests := []struct {
+		name     string
+		consumer *slowEndingConsumer
+		noWait   bool // the fetch is made without a wait, as Dequeue and DequeueByPriority make it
+		wantMsgs int
+		wantErr  error // nil when the fetch returns no error
+	}{
+		{name: "an empty fetch that ends well before the threshold", consumer: &slowEndingConsumer{delay: 100 * time.Millisecond}},
+		{
+			name:     "an empty fetch that ends past the threshold",
+			consumer: &slowEndingConsumer{delay: pastTheThreshold},
+			wantErr:  errSuspectedFetchStall,
+		},
+		{
+			name:     "a message, then silence past the threshold",
+			consumer: &slowEndingConsumer{delay: pastTheThreshold, msgs: []jetstream.Msg{&fakeMsg{data: valid, seq: 1}}},
+			wantMsgs: 1,
+		},
+		{
+			// The delivery is counted although it is terminated and not returned.
+			name:     "a corrupt delivery, then silence past the threshold",
+			consumer: &slowEndingConsumer{delay: pastTheThreshold, msgs: []jetstream.Msg{&fakeMsg{data: invalidMsgpBytes, seq: 1}}},
+		},
+		{
+			name:     "an empty fetch the client ends past the threshold with an error",
+			consumer: &slowEndingConsumer{delay: pastTheThreshold, err: errClient},
+			wantErr:  errClient,
+		},
+		{
+			// The rule belongs to the fetch with a wait: the other form ends on its own deadline.
+			name:     "an empty fetch without a wait that ends past the threshold",
+			consumer: &slowEndingConsumer{delay: pastTheThreshold},
+			noWait:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			replayer := newReplayerWithFakeConsumers(nil)
+			wait := time.Millisecond
+			if tt.noWait {
+				wait = 0
+			}
+
+			msgs, err := replayer.fetchReplayMessages(t.Context(), types.ClusterA, "c", tt.consumer, 10, wait)
+
+			require.Len(t, msgs, tt.wantMsgs)
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+
+				return
+			}
+			require.ErrorIs(t, err, tt.wantErr)
+		})
+	}
+
+	// Through the worker the wait is natsFetchWait, so the fake ends its fetch a little past that and a second.
+	t.Run("a stall that ends while the worker is stopping is not logged", func(t *testing.T) {
+		t.Parallel()
+
+		consumer := &slowEndingConsumer{delay: natsFetchWait + natsFetchSilence + 50*time.Millisecond, fetched: make(chan struct{})}
+		logger := &recordingWorkerLogger{}
+		cfg := newTestNATSBackendConfig()
+		cfg.Logger = logger
+		b := &natsBackend{
+			replayer:    newReplayerWithFakeConsumer(workerConsumerName("high", types.ClusterA), consumer),
+			config:      &cfg,
+			backoffWait: func(time.Duration) <-chan time.Time { return nil }, // never fires; the test stops the worker
+		}
+		stop, returned := runStart(t, b)
+
+		awaitClosed(t, consumer.fetched, "the fetch never began")
+		stop()
+
+		awaitClosed(t, returned, "start must return once the fetch has ended")
+		require.Zero(t, logger.errorCount.Load(), "a fetch that ends unanswered during Stop is not a dequeue failure")
+	})
 }

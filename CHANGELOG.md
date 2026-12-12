@@ -82,6 +82,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for each batch handed to the worker and each renewal, where every failed mark logged a line of its own.
 - **A NATS worker that holds a fetched batch behind a closed gate asks the gate every `PollInterval`.**
   It asked at least every third of `AckWait` as well, which made a difference only for a `PollInterval` longer than that.
+- **`replay.Worker.Stop` on a NATS worker waits for a fetch in flight to end**, where it cancelled the fetch.
+  Nothing can cancel a fetch the worker now sends.
+  The wait is up to about 250ms while the server answers and about 1.25s when it does not (both measured on one machine),
+  and longer when the server's replies arrive late.
+  Once the worker has seen the stop it starts no further fetch.
+  `CQLClient.Close` stops its replay worker and its mirror replay worker one after the other,
+  and waits that long for each of them that is a NATS worker.
+- **A NATS worker fetch that ends with no reply from the server is logged as a suspected stall.**
+  It is the worker's Error line for a failed fetch with an error text of its own,
+  one every 1.35s per cluster while the server stays silent (measured, with the default `PollInterval`).
+  Nothing else reports it: no metric counts it.
+  A server whose replies are more than a second late produces the same line,
+  and a stall that sets in after a delivery is not reported.
+- **An idle NATS worker process sends about 7 pull requests a second, up from about 2**
+  (7.0 and 2.5 measured over the first four seconds, with the default `PollInterval`).
+- **`RetryBounded` on a NATS worker waits between the attempts of a failing message.**
+  It asks the server to redeliver the message no sooner than `RetryDelay`, doubling with each delivery up to `MaxRetryDelay`,
+  where it asked for redelivery at once.
+  The delay is a floor: the retry runs when a later fetch has delivered the message.
+  A failing message keeps its place in the consumer's `MaxAckPending` through those delays as well as through its attempts.
 
 ### Fixed
 
@@ -121,6 +141,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so the gauge froze for as long as a fetched batch waited behind a closed gate, or one attempt took.
   Each cluster's depth is now read once a second on a goroutine of its own.
   The gauge still changes only when a read succeeds.
+- **A NATS worker no longer waits about a second on an empty queue or a partial batch.**
+  The server held a fetch it could not fill for 0.9s.
+  A low-priority backlog behind an empty high-priority queue paid that once per batch,
+  and a batch smaller than the batch size reached the executor 0.9s after it was fetched.
+  The worker now asks the server to hold such a fetch for 250ms.
+  Measured on one machine against a server in the same process:
+  1000 low-priority messages in batches of 100 drained in 9.0s and now drain in 2.5s,
+  and three stored messages reached the executor 0.9s after the worker started and now reach it after 0.25s.
+  `Dequeue` and `DequeueByPriority` keep their one-second fetch.
 - **A NATS worker keeps a fetched batch in progress for as long as it holds it.**
   Outside a gate hold, a message was marked in progress once, just before its own attempt,
   and only under `RetryWhileRetained`.

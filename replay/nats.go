@@ -24,6 +24,22 @@ import (
 	"github.com/arloliu/helix/types"
 )
 
+// natsFetchWait is how long a worker asks the server to hold a pull request it cannot fill.
+// An empty queue and a partial batch cost a worker this long, and Worker.Stop waits for a fetch in flight to end.
+// The Godoc of WorkerConfig.PollInterval, Worker.Stop and CQLClient.Close and docs/replay-system.md quote the value.
+const natsFetchWait = 250 * time.Millisecond
+
+// natsFetchSilence is how long the client goes on reading a fetch after the expiry it asked the server for.
+// When nothing has reached it by then it ends the fetch without an error; anything it does receive starts the time again.
+// It is the client library's own figure and not a setting: this package only reads it, for the stall rule.
+const natsFetchSilence = time.Second
+
+// errSuspectedFetchStall is what a fetch with a wait returns when it ended with nothing from the server:
+// no message, no status and no error, although the wait and natsFetchSilence have passed.
+// A server that answers ends an empty fetch at the wait, so the connection may be stalled.
+// A reply that is only late looks the same, and a stall that sets in after a delivery is not reported.
+var errSuspectedFetchStall = errors.New("helix: suspected stall: a replay fetch ended without any reply from the server")
+
 // NATSReplayerConfig configures the NATS JetStream replayer.
 type NATSReplayerConfig struct {
 	// StreamName is the JetStream stream name for storing replay messages.
@@ -632,7 +648,7 @@ func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, bat
 		return nil, err
 	}
 
-	return n.fetchReplayMessages(ctx, cluster, consumerName, consumer, batchSize)
+	return n.fetchReplayMessages(ctx, cluster, consumerName, consumer, batchSize, 0)
 }
 
 // DequeueByPriority retrieves a batch of replay messages for a specific priority.
@@ -655,6 +671,18 @@ func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, bat
 //   - []ReplayMessage: Batch of messages to process
 //   - error: Error if fetch fails
 func (n *NATSReplayer) DequeueByPriority(ctx context.Context, cluster types.ClusterID, priority types.PriorityLevel, batchSize int) ([]ReplayMessage, error) {
+	return n.dequeueWithWait(ctx, cluster, priority, batchSize, 0)
+}
+
+// dequeueWithWait is DequeueByPriority with the form of the fetch chosen by wait; see fetchReplayMessages.
+// The exported method passes zero, and a worker passes natsFetchWait.
+func (n *NATSReplayer) dequeueWithWait(
+	ctx context.Context,
+	cluster types.ClusterID,
+	priority types.PriorityLevel,
+	batchSize int,
+	wait time.Duration,
+) ([]ReplayMessage, error) {
 	n.mu.RLock()
 	if n.closed {
 		n.mu.RUnlock()
@@ -677,7 +705,7 @@ func (n *NATSReplayer) DequeueByPriority(ctx context.Context, cluster types.Clus
 		return nil, err
 	}
 
-	return n.fetchReplayMessages(ctx, cluster, consumerName, consumer, batchSize)
+	return n.fetchReplayMessages(ctx, cluster, consumerName, consumer, batchSize, wait)
 }
 
 func (n *NATSReplayer) getOrCreateConsumer(
@@ -751,21 +779,56 @@ func (n *NATSReplayer) cappedBatch(batchSize int) int {
 	return batchSize
 }
 
+// startFetch sends one pull request for up to batchSize messages, in the form wait selects; see fetchReplayMessages.
+// The caller calls the returned function once it has read the batch to its end.
+func startFetch(
+	ctx context.Context,
+	consumer jetstream.Consumer,
+	batchSize int,
+	wait time.Duration,
+) (jetstream.MessageBatch, context.CancelFunc, error) {
+	if wait <= 0 {
+		// The client reads the batch under this context, so it is released by the caller and not here.
+		fetchCtx, cancel := context.WithTimeout(ctx, time.Second)
+		msgs, err := consumer.Fetch(batchSize, jetstream.FetchContext(fetchCtx))
+
+		return msgs, cancel, err
+	}
+
+	// Nothing can cancel this request once it is sent, so a caller that has already given up sends none.
+	if err := ctx.Err(); err != nil {
+		return nil, func() {}, err
+	}
+	msgs, err := consumer.Fetch(batchSize, jetstream.FetchMaxWait(wait))
+
+	return msgs, func() {}, err
+}
+
+// fetchReplayMessages sends one pull request to consumer and returns the messages it delivers, decoded.
+//
+// wait selects the form of the request.
+// Zero is the form of Dequeue and DequeueByPriority:
+// the fetch lives under a one-second context, so it ends within a second and ends early when ctx does.
+// A positive wait is the form a worker uses.
+// The server holds the request for that long and then ends it,
+// and the client reads until the server has said so, the batch is full,
+// or nothing has reached it for natsFetchSilence past the wait.
+// ctx cannot end such a fetch: it is only checked before the request is sent.
+// When the client gave up with nothing at all, the fetch returns errSuspectedFetchStall.
 func (n *NATSReplayer) fetchReplayMessages(
 	ctx context.Context,
 	cluster types.ClusterID,
 	consumerName string,
 	consumer jetstream.Consumer,
 	batchSize int,
+	wait time.Duration,
 ) ([]ReplayMessage, error) {
 	// Dequeue, DequeueByPriority and the worker all fetch through here, so this is the one place a request is capped.
 	batchSize = n.cappedBatch(batchSize)
 
-	// Fetch messages
-	fetchCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-
-	msgs, err := consumer.Fetch(batchSize, jetstream.FetchContext(fetchCtx))
+	started := time.Now()
+	msgs, release, err := startFetch(ctx, consumer, batchSize, wait)
+	defer release()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -785,8 +848,11 @@ func (n *NATSReplayer) fetchReplayMessages(
 
 	maxDeliver := n.config.MaxDeliver
 	result := make([]ReplayMessage, 0, batchSize)
+	deliveries := 0
 msgLoop:
 	for msg := range msgs.Messages() {
+		deliveries++
+
 		// Extract delivery metadata
 		meta, metaErr := msg.Metadata()
 		var deliveryCount uint64 = 1
@@ -864,15 +930,21 @@ msgLoop:
 		})
 	}
 
-	// Check for errors during iteration
-	if err := msgs.Error(); err != nil {
-		if !errors.Is(err, jetstream.ErrNoMessages) {
-			if isConsumerGoneErr(err) {
-				n.invalidateConsumer(consumerName)
-			}
+	// With no delivery the loop body never ran, so this is how long the client took to end the fetch,
+	// and it holds no decoding and no callback.
+	elapsed := time.Since(started)
 
-			return result, fmt.Errorf("helix: error during message fetch: %w", err)
+	// Check for errors during iteration
+	batchErr := msgs.Error()
+	if batchErr != nil && !errors.Is(batchErr, jetstream.ErrNoMessages) {
+		if isConsumerGoneErr(batchErr) {
+			n.invalidateConsumer(consumerName)
 		}
+
+		return result, fmt.Errorf("helix: error during message fetch: %w", batchErr)
+	}
+	if wait > 0 && deliveries == 0 && batchErr == nil && elapsed >= wait+natsFetchSilence {
+		return result, errSuspectedFetchStall
 	}
 
 	return result, nil

@@ -859,6 +859,94 @@ func TestNATSBackend_EachBackgroundLoopOfEachClusterTicksOnItsOwn(t *testing.T) 
 	}
 }
 
+// TestNATSBackend_BoundedFailureAsksForTheBackoffOfItsDelivery proves how a failed attempt is settled under RetryBounded:
+// by a NAK that asks the server to wait for the backoff of the delivery it ends,
+// and on the last delivery by a termination and one drop.
+func TestNATSBackend_BoundedFailureAsksForTheBackoffOfItsDelivery(t *testing.T) {
+	tests := []struct {
+		name          string
+		maxRetryDelay time.Duration // zero keeps the default
+		want          []string      // how deliveries one to five are settled
+	}{
+		{
+			name: "the delay doubles with each delivery",
+			want: []string{"nak after 100ms", "nak after 200ms", "nak after 400ms", "nak after 800ms", "term"},
+		},
+		{
+			name:          "MaxRetryDelay caps it",
+			maxRetryDelay: 250 * time.Millisecond,
+			want:          []string{"nak after 100ms", "nak after 200ms", "nak after 250ms", "nak after 250ms", "term"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := newTestNATSBackendConfig()
+			cfg.RetryPolicy = RetryBounded
+			if tt.maxRetryDelay > 0 {
+				cfg.MaxRetryDelay = tt.maxRetryDelay
+			}
+			var dropped []string
+			cfg.OnDrop = func(payload types.ReplayPayload, _ error) { dropped = append(dropped, payloadID(payload)) }
+			var attempts []int
+			cfg.OnError = func(_ types.ReplayPayload, _ error, attempt int) { attempts = append(attempts, attempt) }
+			b := &natsBackend{
+				config:  &cfg,
+				execute: func(context.Context, types.ReplayPayload) error { return errors.New("the cluster refused the write") },
+			}
+
+			const maxDeliver = 5
+			settled := make([]string, maxDeliver) // every settle call of each message, so a second call shows
+			msgs := make([]ReplayMessage, maxDeliver)
+			for i := range msgs {
+				msgs[i] = ReplayMessage{
+					Payload:       numberedPayload(types.ClusterA, i),
+					DeliveryCount: uint64(i + 1),
+					MaxDeliver:    maxDeliver,
+					ackFunc:       func() error { settled[i] += "ack"; return nil },
+					nakFunc:       func() error { settled[i] += "nak"; return nil },
+					nakWithDelayFunc: func(delay time.Duration) error {
+						settled[i] += "nak after " + delay.String()
+
+						return nil
+					},
+					termFunc: func() error { settled[i] += "term"; return nil },
+				}
+			}
+
+			b.processMessages(t.Context(), msgs, false)
+
+			require.Equal(t, tt.want, settled)
+			require.Equal(t, []string{payloadID(msgs[maxDeliver-1].Payload)}, dropped, "only the last delivery is dropped")
+			require.Equal(t, []int{1, 2, 3, 4}, attempts, "OnError gets the delivery count of each retried delivery")
+		})
+	}
+}
+
+// The backoff is computed from a delivery count capped at 1<<30; the attempt OnError gets is not capped.
+func TestNATSBackend_BoundedFailureReportsADeliveryCountAboveTheBackoffCap(t *testing.T) {
+	const delivery = 1<<30 + 1
+	cfg := newTestNATSBackendConfig()
+	cfg.RetryPolicy = RetryBounded
+	var attempts []int
+	cfg.OnError = func(_ types.ReplayPayload, _ error, attempt int) { attempts = append(attempts, attempt) }
+	b := &natsBackend{
+		config:  &cfg,
+		execute: func(context.Context, types.ReplayPayload) error { return errors.New("the cluster refused the write") },
+	}
+	var delays []time.Duration
+	msg := ReplayMessage{
+		Payload:          numberedPayload(types.ClusterA, 0),
+		DeliveryCount:    delivery,
+		MaxDeliver:       delivery + 1,
+		nakWithDelayFunc: func(d time.Duration) error { delays = append(delays, d); return nil },
+	}
+
+	b.processMessages(t.Context(), []ReplayMessage{msg}, false)
+
+	require.Equal(t, []time.Duration{cfg.MaxRetryDelay}, delays)
+	require.Equal(t, []int{delivery}, attempts)
+}
+
 // A failed attempt under RetryWhileRetained is negatively acknowledged with
 // the backoff delay for its delivery count, never terminated.
 func TestNATSBackend_SettleRetained_NaksWithBackoff(t *testing.T) {

@@ -7,12 +7,12 @@ status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
   - {resource: wiring.go, digest: sha256:e1c21ce777574c9b, revision: 9416532}
-  - {resource: session_lifecycle.go, digest: sha256:c4e6e3070d1b4634, revision: 9416532}
+  - {resource: session_lifecycle.go, digest: sha256:c684f1f0570943c4, revision: 9416532}
   - {resource: background_loop.go, digest: sha256:8a2019a45f53ba18, revision: 3b38f02}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 3b38f02}
   - {resource: mirror_dispatch.go, digest: sha256:2cfa64f1379d0b49, revision: 3b38f02}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 3b38f02}
-  - {resource: replay/worker.go, digest: sha256:cbf8784e7748a541, revision: 9416532}
+  - {resource: replay/worker.go, digest: sha256:74c3b2a6c40a18a1, revision: 9416532}
 ---
 
 # What it does

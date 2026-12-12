@@ -46,7 +46,17 @@ import (
 // registered for cleanup with t.Cleanup. This mirrors testutil.StartEmbeddedNATS
 // but lives here to avoid the testutil → helix → replay import cycle.
 // Each configure function adjusts the server options before the server starts.
-func startNATSForTest(t *testing.T, configure ...func(*server.Options)) jetstream.JetStream {
+func startNATSForTest(t testing.TB, configure ...func(*server.Options)) jetstream.JetStream {
+	t.Helper()
+
+	_, js := startNATSServerForTest(t, configure...)
+
+	return js
+}
+
+// startNATSServerForTest is startNATSForTest for a test that also needs the server itself:
+// to shut it down under a running worker, or to reach it through a connection of its own.
+func startNATSServerForTest(t testing.TB, configure ...func(*server.Options)) (*server.Server, jetstream.JetStream) {
 	t.Helper()
 
 	opts := &server.Options{
@@ -76,7 +86,7 @@ func startNATSForTest(t *testing.T, configure ...func(*server.Options)) jetstrea
 		ns.Shutdown()
 	})
 
-	return js
+	return ns, js
 }
 
 // invalidMsgpBytes is a single-byte sequence that is not a valid msgpack array
@@ -88,7 +98,7 @@ var invalidMsgpBytes = msgp.Raw{0xc1}
 // consumer.Fetch with a 1-second window, and a shorter AckWait would cause
 // unacked messages to be redelivered within that same window, producing
 // duplicate entries in the result and making assertions unreliable.
-func newTestReplayer(t *testing.T, js jetstream.JetStream, name, prefix string, opts ...NATSReplayerOption) *NATSReplayer {
+func newTestReplayer(t testing.TB, js jetstream.JetStream, name, prefix string, opts ...NATSReplayerOption) *NATSReplayer {
 	t.Helper()
 
 	r, err := NewNATSReplayer(js, append([]NATSReplayerOption{

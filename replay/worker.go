@@ -28,7 +28,11 @@ type WorkerConfig struct {
 	// Default: 100
 	BatchSize int
 
-	// PollInterval is the interval between dequeue attempts when the queue is empty.
+	// PollInterval is how long a worker waits before it looks again:
+	// after it found nothing to replay, and between two checks of a closed cluster gate.
+	// A NATS worker has found nothing once a fetch on each priority queue has come back empty,
+	// each of which the server held for 250ms before ending it;
+	// it also waits PollInterval after a fetch that failed.
 	// Default: 100ms
 	PollInterval time.Duration
 
@@ -191,7 +195,8 @@ func WithBatchSize(n int) WorkerOption {
 	}
 }
 
-// WithPollInterval sets the polling interval when queue is empty.
+// WithPollInterval sets how long a worker waits before it looks again after it found nothing to replay;
+// see [WorkerConfig.PollInterval].
 func WithPollInterval(d time.Duration) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.PollInterval = d
@@ -575,6 +580,11 @@ func (w *Worker) Start() error {
 // and the goroutines Start registered have exited.
 // A Stop before Start does nothing;
 // a Stop after a completed Stop returns at once.
+//
+// A NATS worker also waits for a fetch in flight to end, because nothing can cancel one.
+// That is up to about 250ms while the server answers and about 1.25s when it does not,
+// and longer when the server's replies arrive late.
+// Once the worker has seen the stop it starts no further fetch.
 //
 // Stop must not be called from anything the worker calls synchronously:
 // the [ExecuteFunc], a callback such as [WithOnDrop], the cluster gate,
