@@ -126,6 +126,15 @@ type NATSReplayerConfig struct {
 	// Use it for alerting or metrics.
 	// Unlike MaxDeliver exhaustion, the Term is sent on the first decode failure — retrying would never succeed.
 	OnCorruptMessage func(err error)
+
+	// BindExistingStream makes [NewNATSReplayer] use a stream that already exists,
+	// named by StreamName, instead of creating or updating one.
+	// The replayer never creates, updates or deletes that stream.
+	// MaxAge, MaxMsgs, MaxBytes, Replicas, DiscardPolicy and DuplicateWindow are the stream's own settings then:
+	// they must keep their defaults, and on success they hold the stream's values.
+	// Set via [WithBindExistingStream].
+	// Default: false
+	BindExistingStream bool
 }
 
 // DefaultNATSReplayerConfig returns the default configuration.
@@ -484,6 +493,26 @@ func WithMaxDeliver(n int) NATSReplayerOption {
 func WithOnCorruptMessage(fn func(err error)) NATSReplayerOption {
 	return func(c *NATSReplayerConfig) {
 		c.OnCorruptMessage = fn
+	}
+}
+
+// WithBindExistingStream makes the replayer use a stream an administrator has already created,
+// instead of creating or updating the stream itself.
+//
+// [NewNATSReplayer] looks the stream up by its name, [WithStreamName] or the default,
+// and never creates, updates or deletes it, whether the lookup succeeds or fails.
+// It fails when the stream does not exist or its information cannot be read.
+//
+// The stream's limits belong to the administrator,
+// so [WithMaxAge], [WithMaxMsgs], [WithMaxBytes], [WithReplicas], [WithDiscardPolicy], [WithRejectNewOnLimit] and [WithDuplicateWindow]
+// are refused together with this option unless they leave their default value.
+// On success [NATSReplayer.Config] reports the stream's values of those settings, as read once when the replayer is built.
+//
+// Returns:
+//   - NATSReplayerOption: Configuration option
+func WithBindExistingStream() NATSReplayerOption {
+	return func(c *NATSReplayerConfig) {
+		c.BindExistingStream = true
 	}
 }
 
