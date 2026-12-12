@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
+
 	"github.com/arloliu/helix/types"
 )
 
@@ -90,6 +92,12 @@ type natsBackend struct {
 	// whose next dead-letter verdict then starts a new count.
 	dlMu        sync.Mutex
 	deadLetters map[uint64]int
+
+	// boundViolations is the last result of checkBoundStream, empty while the stream passes;
+	// it starts empty because the replayer checked the stream when it was built.
+	// boundMu guards it.
+	boundMu         sync.Mutex
+	boundViolations string
 
 	// backoffWait is a test seam allowing deterministic observation of
 	// backoff entry: when set, start() calls it instead of time.After to
@@ -932,10 +940,12 @@ func (b *natsBackend) recordDrop(msg ReplayMessage, err error, reason string) {
 // reportDepth publishes the outstanding message count for a cluster as the queue depth gauge,
 // resets the cluster's age gauge when that count is zero,
 // and releases the dead-letter counts of the sequences below the stream's first sequence, which the same reply carries.
-// A read that fails, or that Stop cancels, publishes, resets and releases nothing.
+// For a bound replayer it also checks the stream's configuration, which the same reply carries too;
+// see checkBoundStream.
+// A read that fails, or that Stop cancels, publishes, resets, releases and checks nothing.
 // The release covers the whole stream, so each cluster's read releases the counts of both clusters.
 func (b *natsBackend) reportDepth(ctx context.Context, cluster types.ClusterID) {
-	depth, firstSeq, err := b.replayer.clusterDepth(ctx, cluster)
+	depth, info, err := b.replayer.clusterDepth(ctx, cluster)
 	if err != nil {
 		b.config.Logger.Debug("failed to read replay backlog depth",
 			"cluster", b.clusterName(cluster),
@@ -953,7 +963,41 @@ func (b *natsBackend) reportDepth(ctx context.Context, cluster types.ClusterID) 
 		// the gauge then reads 0 until that message, or the next one, is taken again.
 		b.config.observeIdle(cluster)
 	}
-	b.forgetDeadLettersBelow(firstSeq)
+	b.forgetDeadLettersBelow(info.State.FirstSeq)
+	if b.replayer.config.BindExistingStream {
+		b.checkBoundStream(info.Config)
+	}
+}
+
+// checkBoundStream runs the checks a bound stream passed when the replayer was built on the configuration a depth read carries,
+// because an administrator can change the stream at any time.
+// It logs an error when the stream starts failing them or fails them differently,
+// and an info line when it passes them again; it stops nothing and changes nothing.
+// The result is the worker's, not a cluster's: the reads of both clusters carry the same stream.
+func (b *natsBackend) checkBoundStream(cfg jetstream.StreamConfig) {
+	violations := ""
+	if err := validateBoundStreamConfig(cfg, b.replayer.config.SubjectPrefix); err != nil {
+		violations = err.Error()
+	}
+
+	// The housekeeping loops of both clusters call this; the lock covers the comparison and its log line.
+	b.boundMu.Lock()
+	defer b.boundMu.Unlock()
+	if violations == b.boundViolations {
+		return
+	}
+	b.boundViolations = violations
+	if violations == "" {
+		b.config.Logger.Info("replay stream meets the conditions of a bound stream again",
+			"stream", b.replayer.config.StreamName,
+		)
+
+		return
+	}
+	b.config.Logger.Error("replay stream no longer meets the conditions of a bound stream; the worker changes nothing",
+		"stream", b.replayer.config.StreamName,
+		"violations", violations,
+	)
 }
 
 // redeliverySchedule builds the server-side redelivery delays for

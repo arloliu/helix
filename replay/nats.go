@@ -1839,19 +1839,20 @@ func (n *NATSReplayer) PendingByCluster(ctx context.Context, cluster types.Clust
 	return depth, err
 }
 
-// clusterDepth is PendingByCluster that also returns the stream's first sequence from the same reply.
-// The subject filter narrows only the per-subject counts; the first sequence is that of the whole stream.
+// clusterDepth is PendingByCluster that also returns the reply the count was read from.
+// The subject filter narrows only the per-subject counts;
+// the reply's first sequence and configuration are those of the whole stream.
 //
 // Returns:
 //   - int: Outstanding messages for that cluster
-//   - uint64: The stream's first sequence, as the server reports it
+//   - *jetstream.StreamInfo: The reply, as the server sent it; nil when the read failed
 //   - error: As PendingByCluster
-func (n *NATSReplayer) clusterDepth(ctx context.Context, cluster types.ClusterID) (int, uint64, error) {
+func (n *NATSReplayer) clusterDepth(ctx context.Context, cluster types.ClusterID) (int, *jetstream.StreamInfo, error) {
 	if err := validateTargetCluster(cluster); err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
 	if n.closed.Load() {
-		return 0, 0, types.ErrSessionClosed
+		return 0, nil, types.ErrSessionClosed
 	}
 
 	// The stream is a work queue: a message stays under its subject until
@@ -1860,7 +1861,7 @@ func (n *NATSReplayer) clusterDepth(ctx context.Context, cluster types.ClusterID
 	filter := n.config.SubjectPrefix + ".*." + string(cluster)
 	info, err := n.streamInfo(ctx, jetstream.WithSubjectFilter(filter))
 	if err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
 
 	total := uint64(0)
@@ -1869,7 +1870,7 @@ func (n *NATSReplayer) clusterDepth(ctx context.Context, cluster types.ClusterID
 	}
 	depth, err := msgsToInt(total)
 
-	return depth, info.State.FirstSeq, err
+	return depth, info, err
 }
 
 // enableRetainedDelivery makes every consumer this replayer writes from now on allow unlimited deliveries
