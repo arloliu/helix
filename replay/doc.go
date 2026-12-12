@@ -81,6 +81,11 @@
 // outage pressure. Use [WithRejectNewOnLimit] when preserving already-admitted
 // replay messages is more important than keeping enqueue calls successful.
 //
+// [NewNATSReplayer] creates or updates its stream, unless it is given [WithBindExistingStream].
+// Then it uses a stream an administrator has created, checks that the stream suits a replay queue,
+// and never creates, updates or deletes it;
+// the stream's limits are the administrator's, and its workers still write their own consumers on it.
+//
 // # Replay Worker
 //
 // The [Worker] type processes replay payloads automatically in the background.
