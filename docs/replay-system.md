@@ -726,6 +726,28 @@ a stopped worker cannot be started again, and a new worker starts with no counts
 Stop every worker on the stream before its sequence history is replaced, and build new workers afterwards.
 Replacing the workers afterwards ends the effect, but does not bring back a message already given up.
 
+#### Failing messages and the consumer's pending limit
+
+On NATS a failed attempt that is not given up on is a delayed `Nak`,
+and the message keeps its place in its consumer's pending count until it succeeds or is given up on.
+Under the default classifier that is every error except `types.ErrInvalidCluster` and `types.ErrInvalidTimestamp`,
+so a backlog of messages that keep failing for a reason the classifier does not name stays pending for as long as the stream retains it.
+The server hands out redeliveries that are due before new messages,
+so a growing failing backlog first slows new messages for that cluster and priority.
+Once the pending count reaches the consumer's `MaxAckPending` (default 1000, shared by every process on the stream),
+the server delivers no new message from that consumer until the count falls;
+with nothing else done, that is when the stream's limits remove the failing messages.
+[Monitor Replay Queue Depth](#5-monitor-replay-queue-depth) gives the gauges that show a consumer in this state.
+
+None of these settings guarantees progress for new messages.
+
+| Setting | What it does | What it does not do |
+|---|---|---|
+| `WithMaxAckPending(n)` on the replayer (must be positive) | Raising it raises the number of failing messages that can wait before new messages stop being delivered. | It does not put new messages ahead of redeliveries that are due. Lowering it makes the block start sooner. The value is written to a consumer that every process on the stream shares, so the value of the process that wrote it last is the one in effect (see [One Configuration per Stream](#11-one-configuration-per-stream)). There is no unlimited setting. |
+| `WithMaxRetryDelay(d)` on the worker | Caps the delay the worker asks for when it returns a failed message for redelivery. A longer cap asks for fewer attempts per second from the same backlog. `NewNATSWorkerChecked` rejects a value that is not positive or is below `WithRetryDelay`; `NewNATSWorker` replaces a value that is not positive with the default and raises a value below `WithRetryDelay` to it. | It does not free pending slots, and a shorter cap raises the load. It is a request, not a schedule: the server applies it only if the request arrives. If the request is lost, the message follows the consumer's own redelivery schedule: under `RetryWhileRetained` at most eight steps doubling from `AckWait` up to the larger of `AckWait` and `d`, which can be much shorter than `d`, and under `RetryBounded` `AckWait`. If the request arrives on a `RetryWhileRetained` consumer, the redelivery can come later than asked, by the consumer's schedule step for that delivery minus `AckWait`; at the first step that difference is zero. A delivery that is already outstanding is not recalled. |
+| `WithReplayClassifier(fn)` | A caller who knows an error is permanent returns `DispositionDeadLetter` for it. Once one worker has seen `WithMaxAttempts` such verdicts for a message, that worker asks the server to stop delivering it. | The count is kept per worker, is not shared between two workers in one process, and is lost when the worker is replaced, so with several processes or restarts a message can be attempted more than `WithMaxAttempts` times. The request to stop delivery is not confirmed: the message is removed only if the request reaches the server. |
+| `WithRetryPolicy(RetryBounded)` | The worker asks the server to stop delivering a message on the delivery that reaches `WithMaxDeliver`, and the server stops at that count on its own as well. A failing message then holds its place in the pending count only until that delivery, not for as long as the stream retains it. | It gives up retrying for as long as the message is retained, for every failure, an unreachable cluster included. A failing message still holds its place through each of its deliveries and the delays between them, so enough failing messages still fill the limit for that long. It changes the consumer every process shares, so every worker on the stream must be stopped to change it (see [One Configuration per Stream](#11-one-configuration-per-stream)). A delivery that never reaches execution still counts, so a message can be given up without an `OnDrop` call, and a message the server has stopped delivering stays in the stream until the stream's limits remove it. |
+
 #### Example: dead-letter CQL syntax errors
 
 A malformed statement never becomes valid by being retried,

@@ -272,6 +272,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the eviction count of `WithEvictionWatch` can be low as well as high.
   The memory worker reports each payload it gives up on once.
   The behaviour is not new; the documentation said "once" and "permanently".
+- **The replay docs describe how messages that keep failing fill a NATS consumer's pending limit.**
+  Under `RetryWhileRetained` a message that keeps failing stays pending for as long as the stream retains it,
+  unless the classifier dead-letters it,
+  and once a consumer's pending count reaches its `MaxAckPending` the server delivers no new message from it.
+  A new section states the condition
+  and what `WithMaxAckPending`, `WithMaxRetryDelay`, `WithReplayClassifier` and `RetryBounded` do and do not do to it:
+  see [Failing messages and the consumer's pending limit](docs/replay-system.md#failing-messages-and-the-consumers-pending-limit).
+  None of them guarantees progress for new messages.
 
 ## [1.12.0] — 2026-11-14
 
