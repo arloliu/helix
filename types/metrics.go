@@ -121,6 +121,7 @@ type MetricsCollector interface {
 
 	// IncReplayDropped increments the counter when a replay payload cannot be enqueued.
 	// This indicates potential data loss if the replay queue is full or unavailable.
+	// The bundled replay workers also call it for each drop they report (see [ReplayBacklogMetrics]).
 	// Metric: [prefix]_replay_dropped_total{cluster="..."}
 	IncReplayDropped(cluster ClusterID)
 

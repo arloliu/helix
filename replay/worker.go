@@ -561,7 +561,8 @@ type workerBackend interface {
 // see [NewMemoryWorker] for what that still couples.
 //
 // Returns:
-//   - error: ErrWorkerAlreadyRunning if already started
+//   - error: If the worker is already running or has been stopped,
+//     or the validation error [NewMemoryWorker] or [NewNATSWorker] left for Start to report
 func (w *Worker) Start() error {
 	if w.startupErr != nil {
 		return w.startupErr

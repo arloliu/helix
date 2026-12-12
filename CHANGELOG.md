@@ -45,7 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that cluster's `replay_queue_depth` gauge is not refreshed during it,
   and the NATS client reports a permissions violation for each request.
   With the permission, the depth read that follows a check is later by the two requests the check sends.
-  See [One Configuration per Stream](docs/replay-system.md#11-one-configuration-per-stream),
+  See [One Configuration per Stream](docs/replay-system.md#12-one-configuration-per-stream),
   and [Messages Stay in the Stream and Are Never Delivered](docs/replay-system.md#messages-stay-in-the-stream-and-are-never-delivered)
   for the messages a finite delivery limit left behind.
 - **A NATS worker exports the state of its consumers as four gauges.**

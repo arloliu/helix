@@ -159,3 +159,7 @@
   and where that state is kept.
   [NATS poison budget](/replay/nats-poison-budget.md) and [Cluster gate](/replay/cluster-gate.md)
   refresh the digest of `replay/nats_worker.go` only; the edit is the at-limit log, which those entries do not describe.
+* **Update**: [Cluster gate](/replay/cluster-gate.md), [NATS consumers](/replay/nats-consumers.md), [NATS worker loop](/replay/nats-worker-loop.md)
+  and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the `replay/worker.go` digest,
+  and [Series created on first use](/contrib/metrics/vm/first-use-series.md) that of `contrib/metrics/vm/vm.go`;
+  the edits are doc comments, which those entries do not describe.

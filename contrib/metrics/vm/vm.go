@@ -712,6 +712,7 @@ func (c *Collector) IncReplayError(cluster types.ClusterID) {
 }
 
 // IncReplayDropped increments the counter when a replay payload cannot be enqueued.
+// The bundled replay workers also call it for each drop they report.
 func (c *Collector) IncReplayDropped(cluster types.ClusterID) {
 	if cluster == types.ClusterA {
 		c.replayDroppedA.Inc()
