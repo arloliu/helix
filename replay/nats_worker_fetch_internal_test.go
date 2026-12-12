@@ -228,6 +228,7 @@ func TestNATSReplayer_PullRequestIsCappedAtAPositiveLimit(t *testing.T) {
 				"helix-worker-A":      consumer,
 			})
 			replayer.config.MaxRequestBatch = tt.limit
+			replayer.stream = &infoStream{} // never read: the consumers are cached
 
 			_, err := replayer.DequeueByPriority(t.Context(), types.ClusterA, types.PriorityHigh, tt.asked)
 			require.NoError(t, err)
