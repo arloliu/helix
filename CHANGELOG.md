@@ -175,6 +175,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which came only after the consumer had been created on the server and cached,
   and left one client subscription behind per call;
   a batch of -1 panicked in the client.
+- **A `NATSReplayer` runs one retry policy: the first NATS worker built on it fixes the policy.**
+  A later worker with the other policy is refused, in either order:
+  `replay.NewNATSWorkerChecked` returns a `types.OptionError` on `WithRetryPolicy`,
+  and `replay.NewNATSWorker` keeps that error, so `Start` returns it.
+  A refused worker changes nothing on the replayer.
+  The policy is fixed whether or not the first worker is started, and stays fixed after it stops,
+  so changing the policy in one process needs every worker stopped and a new replayer.
+  Such a pair used to be accepted:
+  a `RetryWhileRetained` worker built after a `RetryBounded` one rewrote the consumers to unlimited deliveries,
+  and a `RetryBounded` worker built after a `RetryWhileRetained` one dropped messages at its own count on consumers with no limit.
+  **`NewCQLClient` with `WithMirrorReplayer` now fails** on a NATS replayer that already has a `RetryBounded` worker,
+  with `start mirror replay worker:` wrapping that error,
+  because the worker it builds runs `RetryWhileRetained` unless its options set `WithRetryPolicy`;
+  built the other way round, the `RetryBounded` worker is refused.
+  Workers on different replayers, in one process or several, are not affected.
+  See [Retry Policies](docs/replay-system.md#retry-policies).
 
 ### Fixed
 

@@ -759,9 +759,13 @@ func (b *natsBackend) processMessages(ctx context.Context, msgs []ReplayMessage,
 			isLastAttempt := msg.MaxDeliver > 0 && msg.DeliveryCount >= uint64(msg.MaxDeliver)
 
 			if isLastAttempt {
-				// This is the last attempt: the server will not deliver
-				// the message again whether or not the Term is sent or arrives, so
-				// the drop is recorded either way.
+				// This is the last attempt.
+				// While every worker on the stream runs RetryBounded,
+				// the server will not deliver the message again whether or not the Term is sent or arrives,
+				// so the drop is recorded either way.
+				// A RetryWhileRetained worker on another replayer of the stream, in this process or another,
+				// writes the consumers with unlimited deliveries,
+				// and a Term that is lost then lets the message come back after the drop.
 				b.termMessage(msg, "max retries exceeded")
 				b.recordDrop(msg, err, types.ReplayDropMaxAttempts)
 			} else {
@@ -1077,6 +1081,9 @@ func (b *natsBackend) clusterName(cluster types.ClusterID) string {
 // This constructor replaces an invalid option value with a usable one, as each option documents,
 // and keeps an invalid input, such as a nil execute or a replayer not built by [NewNATSReplayer],
 // as the error [Worker.Start] returns.
+// With valid inputs it keeps, as that error, the [types.OptionError] on [WithRetryPolicy]
+// for a retry policy other than the one the first worker built on the replayer fixed;
+// see [WithRetryPolicy].
 // A worker with such an error changes nothing on the replayer.
 // Without one, building the worker installs it as the replayer's observer of corrupt messages,
 // and under [RetryWhileRetained] changes how the replayer writes its consumers; see [WithRetryPolicy].
@@ -1122,6 +1129,9 @@ func NewNATSWorker(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOp
 // which the server would refuse on every fetch;
 // see [WithBatchSize].
 // A replayer not built by [NewNATSReplayer] is refused as an option error on the replayer.
+// Once every other input is valid,
+// a retry policy other than the one the first worker built on the replayer fixed
+// is refused as an option error on [WithRetryPolicy]; see [WithRetryPolicy].
 // When it returns an error it leaves the replayer as it was.
 //
 // Parameters:
@@ -1131,7 +1141,8 @@ func NewNATSWorker(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOp
 //
 // Returns:
 //   - *Worker: A new worker instance
-//   - error: Joined [types.OptionError] values when one or more inputs are invalid
+//   - error: Joined [types.OptionError] values when one or more inputs are invalid,
+//     or the one on WithRetryPolicy when the replayer has the other policy fixed
 func NewNATSWorkerChecked(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOption) (*Worker, error) {
 	config := buildWorkerConfig(opts...)
 	validationErr := joinValidationErrors(

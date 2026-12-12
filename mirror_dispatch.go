@@ -209,6 +209,10 @@ func (c *CQLClient) mirrorReplayOnError() mirror.ErrorHandler {
 // returned worker's lifecycle and must call Start / Stop. The mirror
 // target's lifecycle is also caller-owned.
 //
+// A [*replay.NATSReplayer] refuses a worker
+// whose retry policy differs from that of the first worker built on it (see [replay.WithRetryPolicy]);
+// such a worker is still returned here, and its Start returns the error.
+//
 // Workers in the consumer binary typically run their own observability
 // stack — pass [replay.WithWorkerMetrics] / [replay.WithWorkerLogger] (or
 // equivalent) via opts. No metrics are auto-injected.

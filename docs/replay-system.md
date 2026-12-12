@@ -637,6 +637,22 @@ so every worker on a stream must run the same policy
 (see [One Configuration per Stream](#12-one-configuration-per-stream)).
 Changing the policy, or changing `WithMaxDeliver` under `RetryBounded`, is not a rolling change:
 stop every worker on the stream first.
+
+Within one process a `NATSReplayer` enforces one policy.
+The first NATS worker built on it fixes the policy, whether or not that worker is ever started,
+and a later worker with the other policy is refused:
+`NewNATSWorkerChecked` returns a `types.OptionError` on `WithRetryPolicy`,
+and `NewNATSWorker` keeps that error for `Start`.
+A refused worker changes nothing on the replayer.
+Nothing resets the policy, neither stopping the workers nor closing the replayer,
+so changing it in one process needs every worker stopped and a new replayer.
+The worker `WithMirrorReplayer` builds counts too:
+it runs `RetryWhileRetained` unless its options set `WithRetryPolicy`,
+so given a replayer that already has a `RetryBounded` worker,
+`NewCQLClient` fails with `start mirror replay worker:` wrapping that error,
+and a `RetryBounded` worker built on the replayer after the client is refused.
+Across replayers, in one process or several, nothing is refused;
+the consumer check reports the difference (see [One Configuration per Stream](#12-one-configuration-per-stream)).
 A switch from `RetryWhileRetained` to `RetryBounded` also strands every message whose delivery count is already at or over the new limit,
 unless the consumers are deleted before the workers start again
 (see [Messages Stay in the Stream and Are Never Delivered](#messages-stay-in-the-stream-and-are-never-delivered)).
@@ -751,7 +767,7 @@ None of these settings guarantees progress for new messages.
 | `WithMaxAckPending(n)` on the replayer (must be positive) | Raising it raises the number of failing messages that can wait before new messages stop being delivered. | It does not put new messages ahead of redeliveries that are due. Lowering it makes the block start sooner. The value is written to a consumer that every process on the stream shares, so the value of the process that wrote it last is the one in effect (see [One Configuration per Stream](#12-one-configuration-per-stream)). There is no unlimited setting. |
 | `WithMaxRetryDelay(d)` on the worker | Caps the delay the worker asks for when it returns a failed message for redelivery. A longer cap asks for fewer attempts per second from the same backlog. `NewNATSWorkerChecked` rejects a value that is not positive or is below `WithRetryDelay`; `NewNATSWorker` replaces a value that is not positive with the default and raises a value below `WithRetryDelay` to it. | It does not free pending slots, and a shorter cap raises the load. It is a request, not a schedule: the server applies it only if the request arrives. If the request is lost, the message follows the consumer's own redelivery schedule: under `RetryWhileRetained` at most eight steps doubling from `AckWait` up to the larger of `AckWait` and `d`, which can be much shorter than `d`, and under `RetryBounded` `AckWait`. If the request arrives on a `RetryWhileRetained` consumer, the redelivery can come later than asked, by the consumer's schedule step for that delivery minus `AckWait`; at the first step that difference is zero. A delivery that is already outstanding is not recalled. |
 | `WithReplayClassifier(fn)` | A caller who knows an error is permanent returns `DispositionDeadLetter` for it. Once one worker has seen `WithMaxAttempts` such verdicts for a message, that worker asks the server to stop delivering it. | The count is kept per worker, is not shared between two workers in one process, and is lost when the worker is replaced, so with several processes or restarts a message can be attempted more than `WithMaxAttempts` times. The request to stop delivery is not confirmed: the message is removed only if the request reaches the server. |
-| `WithRetryPolicy(RetryBounded)` | The worker asks the server to stop delivering a message on the delivery that reaches `WithMaxDeliver`, and the server stops at that count on its own as well. A failing message then holds its place in the pending count only until that delivery, not for as long as the stream retains it. | It gives up retrying for as long as the message is retained, for every failure, an unreachable cluster included. A failing message still holds its place through each of its deliveries and the delays between them, so enough failing messages still fill the limit for that long. It changes the consumer every process shares, so every worker on the stream must be stopped to change it (see [One Configuration per Stream](#12-one-configuration-per-stream)). A delivery that never reaches execution still counts, so a message can be given up without an `OnDrop` call, and a message the server has stopped delivering stays in the stream until the stream's limits remove it. |
+| `WithRetryPolicy(RetryBounded)` | The worker asks the server to stop delivering a message on the delivery that reaches `WithMaxDeliver`, and the server stops at that count on its own as well. A failing message then holds its place in the pending count only until that delivery, not for as long as the stream retains it. | It gives up retrying for as long as the message is retained, for every failure, an unreachable cluster included. A failing message still holds its place through each of its deliveries and the delays between them, so enough failing messages still fill the limit for that long. It changes the consumer every process shares, so every worker on the stream must be stopped to change it (see [One Configuration per Stream](#12-one-configuration-per-stream)), and a process changing it needs a new replayer (see [Retry Policies](#retry-policies)). A delivery that never reaches execution still counts, so a message can be given up without an `OnDrop` call, and a message the server has stopped delivering stays in the stream until the stream's limits remove it. |
 
 A NATS worker logs a consumer it observes in this state.
 It observes a consumer through the read its consumer check makes when the worker starts and then every 30 seconds,
@@ -976,7 +992,7 @@ collectors implementing `types.ReplayStreamMetrics` instead:
   A `Term` that was sent and never reached the server is not counted.
   Under `RetryBounded`, after an execution that failed on the last permitted delivery,
   a `Term` that could not be sent is still recorded as a `max_attempts` drop,
-  because the server will not deliver the message again either way;
+  because, while every worker on the stream runs `RetryBounded`, the server will not deliver the message again either way;
   under `RetryWhileRetained` the message comes back and is settled again, so only the failure is counted.
 - `{prefix}_replay_evicted_total`, with a `replay_evicted` cluster event and
   a `Warn` line: messages the stream removed without this process
@@ -1439,11 +1455,14 @@ for the same messages to be non-overlapping. The built-in `NATSWorker` uses
 `DequeueByPriority()` exclusively.
 
 While no `RetryWhileRetained` worker has been built on a replayer,
-a consumer it creates for a manual `DequeueByPriority()` carries `WithMaxDeliver` as its delivery limit.
+a consumer it creates for a manual `Dequeue()` or `DequeueByPriority()` carries `WithMaxDeliver` as its delivery limit.
 Building such a worker on the same replayer afterwards makes the replayer write the consumer again,
 at the next fetch from it,
 with unlimited deliveries and that worker's redelivery schedule.
 Until that fetch the consumer keeps the earlier limit.
+A manual dequeue is not a worker and fixes no retry policy on the replayer.
+Each message it returns carries the replayer's `WithMaxDeliver` in `ReplayMessage.MaxDeliver`,
+also once the consumer allows unlimited deliveries.
 
 Every process on the stream shares those consumers,
 and a process that consumes manually and builds no such worker writes them with a finite delivery limit.
@@ -1672,9 +1691,11 @@ that cluster's `{prefix}_replay_queue_depth` gauge is not refreshed during it,
 and the NATS client reports a permissions violation for each request.
 A read that fails is logged at `Debug`, and nothing is compared.
 
-Two workers built on one replayer do not get a redelivery schedule each.
-The replayer holds one schedule, that of the `RetryWhileRetained` worker built last, whether or not that worker was started,
+Two `RetryWhileRetained` workers built on one replayer do not get a redelivery schedule each.
+The replayer holds one schedule, that of the worker built last, whether or not that worker was started,
 and both workers compare with it.
+A replayer refuses a worker of the other retry policy (see [Retry Policies](#retry-policies)),
+so two workers of one replayer never disagree on the delivery limit.
 Each of them runs its own check, so the requests and the log lines double.
 
 ### 13. Do Not Edit the Worker's Consumers

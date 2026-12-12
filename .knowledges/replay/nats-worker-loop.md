@@ -6,9 +6,9 @@ tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lea
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:0c49705eeb310858, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:41ec7ff618bdbff5, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:14af04f5b6dd75c2, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:1d8bc464fec06230, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:12072d78e59c429e, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:03bf998bf7300992, revision: 2075478}
   - {resource: replay/validation.go, digest: sha256:c2a3d39c03779e34, revision: 2075478}
 ---
 
@@ -180,6 +180,11 @@ Whatever that fetch delivered is NAK'd by `nakTail` like any other unprocessed t
 Under `RetryBounded` a failed delivery that is not the last is settled with a delayed NAK of
 `calculateBackoff(deliveryCount, RetryDelay, MaxRetryDelay)`, the schedule `settleRetained` uses.
 The last delivery is terminated, which is what frees its place in the consumer's pending count.
+The drop is recorded on that delivery whether or not the `Term` arrives:
+the worker's own replayer refuses a `RetryWhileRetained` worker once a `RetryBounded` one is built
+(see [NATS consumers](/replay/nats-consumers.md)), so its consumers keep the limit,
+unless a `RetryWhileRetained` worker on another replayer of the stream, in this process or another,
+has written them with unlimited deliveries.
 
 # Invariants
 

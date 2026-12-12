@@ -181,7 +181,8 @@ type NATSReplayer struct {
 	// The worker's eviction watch swaps it to zero once a poll.
 	settled atomic.Uint64
 
-	// redeliveryBackoff is set when a worker running RetryWhileRetained is built without a validation error.
+	// redeliveryBackoff is set when a worker running RetryWhileRetained is built without a validation error,
+	// which happens only while the replayer's retry policy is unset or RetryWhileRetained.
 	// Every consumer the replayer writes from then on allows unlimited deliveries
 	// and uses this server-side redelivery schedule for unacknowledged messages.
 	// That includes a consumer it created earlier, which it writes again at the next fetch from it.
@@ -1508,10 +1509,12 @@ type ReplayMessage struct {
 	// Starts at 1 for the first delivery.
 	DeliveryCount uint64
 
-	// MaxDeliver is the maximum delivery attempts configured for this consumer.
-	// When DeliveryCount equals MaxDeliver and the message is Nak'd, it will be dropped.
-	// Under RetryWhileRetained the consumer allows unlimited deliveries and
-	// the worker's MaxAttempts bounds dead-letter attempts instead.
+	// MaxDeliver is the replayer's [WithMaxDeliver] value,
+	// the delivery limit its consumers carry while no [RetryWhileRetained] worker has been built on it.
+	// While that limit is in force, a message whose DeliveryCount has reached MaxDeliver is not delivered again.
+	// Once such a worker has been built, the replayer writes its consumers with unlimited deliveries,
+	// and the worker's MaxAttempts bounds dead-letter attempts instead;
+	// MaxDeliver still carries the configured value, on a message from a manual Dequeue or DequeueByPriority as well.
 	MaxDeliver int
 
 	// StreamSequence is the message's sequence number in the stream.
@@ -1790,6 +1793,8 @@ func (n *NATSReplayer) clusterDepth(ctx context.Context, cluster types.ClusterID
 // and does not keep the delivery limit or the schedule it was created with.
 // A worker running RetryWhileRetained calls it when it is built without a validation error,
 // whether or not it is ever started.
+// A replayer whose first worker ran RetryBounded refuses such a worker before this point,
+// so its consumers keep the finite delivery limit that worker counts on.
 func (n *NATSReplayer) enableRetainedDelivery(backoff []time.Duration) {
 	n.mu.Lock()
 	n.redeliveryBackoff = backoff

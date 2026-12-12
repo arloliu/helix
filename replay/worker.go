@@ -219,7 +219,7 @@ func WithRetryDelay(d time.Duration) WorkerOption {
 // that the replayer writes to its consumers.
 // Every process on the stream shares those consumers, and the schedule in force is the one written last,
 // so every such worker on a stream must set the same value.
-// Two workers built on one replayer do not each get a schedule: the replayer writes that of the worker built last.
+// Two such workers built on one replayer do not each get a schedule: the replayer writes that of the worker built last.
 // A NATS worker logs an Error line when a consumer it has written holds another schedule.
 // That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
 func WithMaxRetryDelay(d time.Duration) WorkerOption {
