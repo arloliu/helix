@@ -151,8 +151,32 @@ func validateNATSReplayerConfigForChecked(config NATSReplayerConfig) error {
 			newOptionError(natsReplayerComponent, "WithDiscardPolicy", "must be DiscardOld or DiscardNew"),
 		)
 	}
+	if config.BindExistingStream {
+		errList = append(errList, validateNATSBindOptions(config)...)
+	}
 
 	return joinValidationErrors(errList...)
+}
+
+// validateNATSBindOptions reports each stream setting a bound configuration moved off its default.
+// Those settings belong to the stream an administrator created, so the replayer could only ignore them.
+func validateNATSBindOptions(config NATSReplayerConfig) []error {
+	defaults := DefaultNATSReplayerConfig()
+	const reason = "must keep its default with WithBindExistingStream, which uses the stream's own value"
+	var errList []error
+	add := func(changed bool, option, note string) {
+		if changed {
+			errList = append(errList, newOptionError(natsReplayerComponent, option, reason+note))
+		}
+	}
+	add(config.MaxAge != defaults.MaxAge, "WithMaxAge", "")
+	add(config.MaxMsgs != defaults.MaxMsgs, "WithMaxMsgs", "")
+	add(config.MaxBytes != defaults.MaxBytes, "WithMaxBytes", "")
+	add(config.Replicas != defaults.Replicas, "WithReplicas", "")
+	add(config.DiscardPolicy != defaults.DiscardPolicy, "WithDiscardPolicy", " (WithRejectNewOnLimit sets it too)")
+	add(config.DuplicateWindow != defaults.DuplicateWindow, "WithDuplicateWindow", "")
+
+	return errList
 }
 
 // validateNATSRetryBudget reports the option error a NATS worker's delivery
