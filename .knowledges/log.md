@@ -165,3 +165,5 @@
   the edits are doc comments, which those entries do not describe.
 * **Update**: every entry that cites `replay/nats.go`, `replay/worker.go` or `types/replay_consumer_metrics.go` refreshes that digest only;
   the edits are doc comments on the consumer check, the consumer gauges, `Worker.Start`, `Worker.Stop` and `ReplayMessage.Term`, which those entries do not describe.
+* **Update**: every entry that cites `replay/worker.go` refreshes that digest only;
+  the edit is the doc comment of `Worker.MetricsConfigured`, which those entries do not describe.
