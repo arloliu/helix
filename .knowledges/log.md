@@ -90,3 +90,11 @@
   and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the `replay/worker.go` digest only;
   the edit is to `SetMetrics` and to how the optional metrics interfaces are resolved,
   which those entries do not describe.
+* **Creation**: [NATS consumers](/replay/nats-consumers.md) records what the replayer's lock covers and what it does not:
+  the closed flag is an atomic value outside it,
+  a consumer creation holds the write lock across its round-trip to the server,
+  every fetch, `Close`, cache invalidation and the retained-delivery hook wait behind it,
+  `Enqueue`, `Pending` and `PendingByCluster` do not, and the creation reads the flag again under the write lock.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) and [Replay argument encoding](/replay/argument-encoding.md)
+  refresh the `replay/nats.go` digest only;
+  the edit is the closed flag and where it is read, which those entries do not describe.

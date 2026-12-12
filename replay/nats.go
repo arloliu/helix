@@ -150,8 +150,13 @@ type NATSReplayer struct {
 	stream    jetstream.Stream
 	config    NATSReplayerConfig
 	consumers map[string]jetstream.Consumer
-	closed    bool
-	mu        sync.RWMutex
+	// closed is set by Close, under mu, and read without it,
+	// so a call that only needs to know whether the replayer is closed does not wait for a consumer creation.
+	closed atomic.Bool
+	// mu guards consumers and redeliveryBackoff.
+	// A consumer creation holds it for writing across its round-trip to the server,
+	// which keeps Close from dropping the cache between the creation's closed check and its insert.
+	mu sync.RWMutex
 	// infoMu serializes stream.Info, which writes the handle's cached info.
 	infoMu sync.Mutex
 
@@ -557,13 +562,9 @@ func newNATSReplayMessage(payload types.ReplayPayload) (natsReplayMessage, error
 // Returns:
 //   - error: nil on success, error on publish failure
 func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload) error {
-	n.mu.RLock()
-	if n.closed {
-		n.mu.RUnlock()
-
+	if n.closed.Load() {
 		return types.ErrSessionClosed
 	}
-	n.mu.RUnlock()
 
 	if err := validateTargetCluster(payload.TargetCluster); err != nil {
 		return err
@@ -632,13 +633,9 @@ func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload)
 //   - []ReplayMessage: Batch of messages to process
 //   - error: Error if fetch fails
 func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, batchSize int) ([]ReplayMessage, error) {
-	n.mu.RLock()
-	if n.closed {
-		n.mu.RUnlock()
-
+	if n.closed.Load() {
 		return nil, types.ErrSessionClosed
 	}
-	n.mu.RUnlock()
 
 	consumerName := "helix-worker-" + string(cluster)
 	filterSubject := n.config.SubjectPrefix + ".*." + string(cluster)
@@ -683,13 +680,9 @@ func (n *NATSReplayer) dequeueWithWait(
 	batchSize int,
 	wait time.Duration,
 ) ([]ReplayMessage, error) {
-	n.mu.RLock()
-	if n.closed {
-		n.mu.RUnlock()
-
+	if n.closed.Load() {
 		return nil, types.ErrSessionClosed
 	}
-	n.mu.RUnlock()
 
 	// Build priority-specific subject
 	priorityStr := "low"
@@ -723,7 +716,8 @@ func (n *NATSReplayer) getOrCreateConsumer(
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if n.closed {
+	// Read under the write lock, which Close also takes: the insert below must not find a cache Close has dropped.
+	if n.closed.Load() {
 		return nil, types.ErrSessionClosed
 	}
 	if consumer, ok = n.consumers[consumerName]; ok {
@@ -1419,13 +1413,9 @@ func (m *ReplayMessage) Term() error {
 //     count overflows the platform int width (only possible on 32-bit
 //     builds with a very large stream)
 func (n *NATSReplayer) Pending(ctx context.Context) (int, error) {
-	n.mu.RLock()
-	if n.closed {
-		n.mu.RUnlock()
-
+	if n.closed.Load() {
 		return 0, types.ErrSessionClosed
 	}
-	n.mu.RUnlock()
 
 	info, err := n.streamInfo(ctx)
 	if err != nil {
@@ -1514,7 +1504,7 @@ func (n *NATSReplayer) Close() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	n.closed = true
+	n.closed.Store(true)
 	// Drop cached consumer references; the durable consumers themselves
 	// remain on the server and are owned by the caller's NATS connection.
 	n.consumers = nil
@@ -1559,10 +1549,7 @@ func (n *NATSReplayer) PendingByCluster(ctx context.Context, cluster types.Clust
 	if err := validateTargetCluster(cluster); err != nil {
 		return 0, err
 	}
-	n.mu.RLock()
-	closed := n.closed
-	n.mu.RUnlock()
-	if closed {
+	if n.closed.Load() {
 		return 0, types.ErrSessionClosed
 	}
 
