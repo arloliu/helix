@@ -186,6 +186,11 @@ type NATSReplayer struct {
 	// and uses this server-side redelivery schedule for unacknowledged messages.
 	// That includes a consumer it created earlier, which it writes again at the next fetch from it.
 	redeliveryBackoff []time.Duration
+
+	// retryPolicy is the retry policy of the first worker built on this replayer without a validation error:
+	// 0 until then, 1 for RetryBounded, 2 for RetryWhileRetained.
+	// claimRetryPolicy sets it once, and nothing resets it.
+	retryPolicy atomic.Int32
 }
 
 // NATSReplayerOption configures a NATSReplayer.
@@ -1791,6 +1796,26 @@ func (n *NATSReplayer) enableRetainedDelivery(backoff []time.Duration) {
 	// After Close the cache is nil, and clearing it leaves it nil.
 	clear(n.consumers)
 	n.mu.Unlock()
+}
+
+// claimRetryPolicy fixes p as the retry policy of every worker built on this replayer, if none is fixed yet,
+// and returns nil when p is the policy fixed.
+// It returns an option error on WithRetryPolicy when the other policy is:
+// the two policies want different delivery limits on the consumers this replayer writes.
+// Both worker constructors call it last, once every other check has passed,
+// so a worker refused for another reason fixes nothing.
+func (n *NATSReplayer) claimRetryPolicy(p ReplayRetryPolicy) error {
+	// other names the policy that is not p: the one in force whenever p is refused.
+	want, other := int32(1), "RetryWhileRetained"
+	if p == RetryWhileRetained {
+		want, other = 2, "RetryBounded"
+	}
+	if n.retryPolicy.CompareAndSwap(0, want) || n.retryPolicy.Load() == want {
+		return nil
+	}
+
+	return newOptionError(natsWorkerComponent, "WithRetryPolicy",
+		"must be "+other+", the retry policy fixed by the first worker built on this replayer")
 }
 
 // workerConsumer returns the name of the durable consumer a worker uses for one priority level of one cluster,
