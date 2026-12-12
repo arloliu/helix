@@ -1074,7 +1074,7 @@ func (b *natsBackend) clusterName(cluster types.ClusterID) string {
 //
 // For production configuration that should fail fast on invalid inputs,
 // use [NewNATSWorkerChecked].
-// This constructor replaces an invalid option value with its default,
+// This constructor replaces an invalid option value with a usable one, as each option documents,
 // and keeps an invalid input, such as a nil execute or a replayer not built by [NewNATSReplayer],
 // as the error [Worker.Start] returns.
 // A worker with such an error changes nothing on the replayer.

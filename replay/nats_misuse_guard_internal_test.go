@@ -42,7 +42,8 @@ func cachedConsumers(r *NATSReplayer) []string {
 // TestNATSReplayer_ZeroValueRefusesEveryCallThatNeedsTheServer pins that a replayer not built by NewNATSReplayer
 // returns an error from each call that would reach the server, instead of panicking,
 // also once a worker construction has been attempted on it,
-// and that a closed one reports the close first.
+// and that a closed one reports the close first,
+// both ahead of an invalid argument.
 func TestNATSReplayer_ZeroValueRefusesEveryCallThatNeedsTheServer(t *testing.T) {
 	calls := map[string]func(r *NATSReplayer) error{
 		"Enqueue": func(r *NATSReplayer) error { return r.Enqueue(t.Context(), numberedPayload(types.ClusterA, 0)) },
@@ -63,6 +64,19 @@ func TestNATSReplayer_ZeroValueRefusesEveryCallThatNeedsTheServer(t *testing.T) 
 		},
 		"PendingByCluster": func(r *NATSReplayer) error {
 			_, err := r.PendingByCluster(t.Context(), types.ClusterA)
+
+			return err
+		},
+		"Enqueue with an invalid cluster": func(r *NATSReplayer) error {
+			return r.Enqueue(t.Context(), numberedPayload("X", 0))
+		},
+		"Dequeue with a batch of zero": func(r *NATSReplayer) error {
+			_, err := r.Dequeue(t.Context(), types.ClusterA, 0)
+
+			return err
+		},
+		"DequeueByPriority with a batch of zero": func(r *NATSReplayer) error {
+			_, err := r.DequeueByPriority(t.Context(), types.ClusterA, types.PriorityHigh, 0)
 
 			return err
 		},
@@ -206,7 +220,7 @@ func TestNewNATSWorker_AValidationErrorLeavesTheReplayerAsItWas(t *testing.T) {
 
 // TestNATSWorker_BothConstructorsOnTheSameInvalidOptions pins how the two constructors differ
 // on one set of invalid options:
-// the legacy one replaces each value with its default and stores no error,
+// the legacy one replaces these values with their defaults and stores no error,
 // the checked one returns every option error joined and no worker.
 func TestNATSWorker_BothConstructorsOnTheSameInvalidOptions(t *testing.T) {
 	js := startNATSForTest(t)

@@ -7,7 +7,7 @@ status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
   - {resource: replay/nats.go, digest: sha256:41ec7ff618bdbff5, revision: 2075478}
-  - {resource: replay/nats_worker.go, digest: sha256:d2c95468d96a08a9, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:0c49705eeb310858, revision: 2075478}
   - {resource: replay/worker.go, digest: sha256:14af04f5b6dd75c2, revision: 2075478}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:8613348a58915b6e, revision: 2075478}
 ---
