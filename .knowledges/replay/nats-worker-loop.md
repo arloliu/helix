@@ -4,11 +4,11 @@ title: NATS worker loop
 description: How a NATS worker's cluster goroutine asks the server for messages, how long each pull request is held and what ends it, where its size is decided, what keeps a fetched batch from being redelivered while the worker holds it, what runs beside the fetch loop and on which schedule, and how the loop sees Stop.
 tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lease, in-progress, ack-wait, housekeeping, depth-gauge, consumer-check, stop]
 status: draft
-generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-13T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:847826451a57fd91, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
   - {resource: replay/nats.go, digest: sha256:fa00f5c6cf6331f9, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:03bf998bf7300992, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:188a697a5027d295, revision: 06386a0}
   - {resource: replay/validation.go, digest: sha256:c187cd7d5d6ad39d, revision: 2075478}
 ---
 
@@ -181,6 +181,10 @@ Whatever that fetch delivered is NAK'd by `nakTail` like any other unprocessed t
 **Bounded retries.**
 Under `RetryBounded` a failed delivery that is not the last is settled with a delayed NAK of
 `calculateBackoff(deliveryCount, RetryDelay, MaxRetryDelay)`, the schedule `settleRetained` uses.
+`calculateBackoff` doubles `RetryDelay` once per earlier delivery through `doubleWithin`,
+which takes `MaxRetryDelay` itself once doubling would pass it, comparing before it doubles,
+so a `MaxRetryDelay` near the largest duration does not wrap the delay negative,
+which `nakMessage` would send as a NAK with no delay.
 The last delivery is terminated, which is what frees its place in the consumer's pending count.
 The drop is recorded on that delivery whether or not the `Term` arrives:
 the worker's own replayer refuses a `RetryWhileRetained` worker once a `RetryBounded` one is built
@@ -209,6 +213,8 @@ has written them with unlimited deliveries.
 - The cap is applied in `fetchReplayMessages` only; no constructor clamps `BatchSize`.
 - `validateNATSBatchSize` and the cap share `cappedBatch`, so the rule for a limit of zero is stated once.
 - `validateNATSBatchSize` makes no network call and returns nil for a nil replayer.
+- For a positive `RetryDelay` no larger than `MaxRetryDelay`, `calculateBackoff` returns a positive delay,
+  at most `MaxRetryDelay`, and never a smaller one for a later attempt.
 
 # Failure modes
 
@@ -264,7 +270,8 @@ has written them with unlimited deliveries.
   `(*natsBackend).pull`
 - the two forms of a fetch: `replay/nats.go` → `startFetch`, `(*NATSReplayer).fetchReplayMessages`,
   `(*NATSReplayer).dequeueWithWait`, `natsFetchWait`, `natsFetchSilence`, `errSuspectedFetchStall`
-- bounded retry delay: `replay/nats_worker.go` → `(*natsBackend).processMessages`; `replay/worker.go` → `calculateBackoff`
+- bounded retry delay: `replay/nats_worker.go` → `(*natsBackend).processMessages`, `(*natsBackend).nakMessage`;
+  `replay/worker.go` → `calculateBackoff`, `doubleWithin`
 - lease: `replay/nats_worker.go` → `natsLease`, `(*natsLease).handOver`, `(*natsLease).sweep`, `(*natsLease).release`,
   `leaseInterval`
 - hand-over and lease loop: `replay/nats_worker.go` → `(*natsBackend).handOver`, `(*natsBackend).startLease`,

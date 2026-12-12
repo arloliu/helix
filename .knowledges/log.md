@@ -204,3 +204,13 @@
   Every other entry that cites `replay/nats.go`, `replay/nats_worker.go`, `replay/validation.go` or `wiring.go` refreshes that digest only;
   the edits are the bound mode, the depth read returning the stream info it read, and the wording of the stream warnings for a bound replayer,
   which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) records that `redeliverySchedule` doubles through `doubleWithin`,
+  which takes the limit once doubling would pass it, so no step wraps negative,
+  with the invariant that every step is positive, non-decreasing and within the limit;
+  and that on replayers of different streams two workers on one collector alternate every consumer series,
+  a pair a client sets up by default through `buildMirrorReplayWorker` and `autoInjectMetricsAndLogger`,
+  which the entry now cites with `mirror_dispatch.go` and `wiring.go`.
+  [NATS worker loop](/replay/nats-worker-loop.md) records that `calculateBackoff` doubles through the same helper,
+  so a delay no longer wraps negative into a NAK with no delay.
+  Every other entry that cites `replay/nats_worker.go` or `replay/worker.go` refreshes that digest only;
+  the edits are those two loops, which those entries do not describe.

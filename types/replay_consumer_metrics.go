@@ -50,6 +50,12 @@ package types
 // the maxima of different series can come from different processes.
 // The mismatch count is relative to the reporting process,
 // so two processes can report different numbers for one consumer.
+//
+// The series carry no label for the worker,
+// so two NATS workers that report to one collector write the same series.
+// On one replayer they read the same consumers, and a stopped worker's Clear lasts until the other's next read.
+// On replayers of different streams each read overwrites the other's values.
+// Give each such worker its own collector, or let only one of them report these gauges.
 type ReplayConsumerMetrics interface {
 	// SetReplayConsumerAckPending sets the consumer's count of delivered, unacknowledged messages.
 	SetReplayConsumerAckPending(cluster ClusterID, priority PriorityLevel, pending int)

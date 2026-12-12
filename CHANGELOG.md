@@ -334,6 +334,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With a nil execute function, for example, it installed its corrupt-message observer on the replayer,
   and under `RetryWhileRetained` its redelivery schedule, which also dropped the replayer's cached consumers,
   although `Start` would refuse the worker.
+- **A replay worker's retry delays no longer overflow near the largest duration.**
+  Both workers doubled a delay before comparing it with `WithMaxRetryDelay`,
+  and nothing bounds that maximum from above,
+  so with a maximum above about 146 years a large delay wrapped:
+  the wait before a failed payload's next attempt came out negative and then zero,
+  and a `RetryWhileRetained` NATS worker's redelivery schedule,
+  which its replayer sends as the consumers' `BackOff`, held a negative step followed by zeros.
+  A delay now becomes the maximum once doubling would pass it.
+  Delays that did not overflow are unchanged.
 
 ### Documentation
 
@@ -362,6 +371,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and what `WithMaxAckPending`, `WithMaxRetryDelay`, `WithReplayClassifier` and `RetryBounded` do and do not do to it:
   see [Failing messages and the consumer's pending limit](docs/replay-system.md#failing-messages-and-the-consumers-pending-limit).
   None of them guarantees progress for new messages.
+- **The replay docs say that NATS workers sharing a collector share its consumer gauges.**
+  The four consumer series carry no label for the worker,
+  so two NATS workers that report to one collector write the same series:
+  on one replayer a stopped worker's withdrawal lasts until the other's next read,
+  and on replayers of different streams each read overwrites the other's values.
+  Give each such worker its own collector, or let only one of them report the consumer gauges.
+  A client hands its `WithMetrics` collector to both its replay worker and its mirror replay worker
+  unless they were built with `WithWorkerMetrics`;
+  with NATS workers on replayers of different streams,
+  pass `WithWorkerMetrics` in the worker options of `WithMirrorReplayer`.
+  See [Monitor Replay Queue Depth](docs/replay-system.md#5-monitor-replay-queue-depth).
 
 ## [1.12.0] — 2026-11-14
 

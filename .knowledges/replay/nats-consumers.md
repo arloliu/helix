@@ -4,12 +4,14 @@ title: NATS consumers
 description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, how the first worker built fixes the replayer's retry policy, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, when a worker logs a consumer at its pending limit, which calls wait for a write, and what its lock and its closed flag each protect.
 tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, pending-limit-log, max-ack-pending, metrics, max-deliver, backoff, retained-delivery, retry-policy, lock, closed-flag, close, enqueue]
 status: draft
-generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
+generated: {by: "claude/fable-5.2", at: 2026-12-13T00:00:00Z}
 sources:
   - {resource: replay/nats.go, digest: sha256:fa00f5c6cf6331f9, revision: 2075478}
-  - {resource: replay/nats_worker.go, digest: sha256:847826451a57fd91, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:03bf998bf7300992, revision: 2075478}
-  - {resource: types/replay_consumer_metrics.go, digest: sha256:8613348a58915b6e, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
+  - {resource: replay/worker.go, digest: sha256:188a697a5027d295, revision: 06386a0}
+  - {resource: types/replay_consumer_metrics.go, digest: sha256:0ccf0c312c4b4764, revision: 06386a0}
+  - {resource: mirror_dispatch.go, digest: sha256:492e175860792985, revision: 06386a0}
+  - {resource: wiring.go, digest: sha256:18043cbe8cf7ddfb, revision: 06386a0}
 ---
 
 # What it does
@@ -70,7 +72,10 @@ A `NewNATSWorker` that keeps an error for `Start` calls neither it nor `setCorru
 so it leaves the schedule, the observer and the cache as they were;
 `NewNATSWorkerChecked` returns its error before it builds anything.
 The schedule it passes comes from `redeliverySchedule`:
-the replayer's `AckWait`, doubled up to the worker's `MaxRetryDelay`.
+the replayer's `AckWait`, doubled up to the worker's `MaxRetryDelay` or `AckWait`, whichever is larger,
+in at most `maxRedeliverySteps` steps, the last of them that limit when there is room for it.
+Each doubling goes through `doubleWithin`, which takes the limit itself once doubling would pass it,
+comparing before it doubles, so a limit near the largest duration does not wrap a step negative.
 Under the write lock the hook stores the schedule and empties the cache.
 Emptying the cache is what reaches a consumer the replayer created earlier,
 with a finite delivery limit or with another worker's schedule:
@@ -223,6 +228,8 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - Every `CreateOrUpdateConsumer` request carries what `consumerConfig` returned under the same hold of the write lock.
 - `enableRetainedDelivery` empties the cache map and never replaces it, so the cache of a closed replayer stays nil.
 - `redeliveryBackoff` is only ever replaced by another schedule, and is never set on a replayer whose first worker ran `RetryBounded`.
+- Every step of a schedule `redeliverySchedule` returns is positive,
+  none is smaller than the one before, and none passes its limit.
 - `retryPolicy` goes from 0 to a policy once, by compare-and-swap, and never changes after.
 - A worker refused by the claim installs neither the corrupt-message observer nor the redelivery schedule.
 - The consumer check sends consumer-info requests and nothing else, and never writes the cache.
@@ -271,7 +278,12 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
   fails at once and is logged at Debug.
 - Two workers that report to one collector write the same series, and nothing counts the reporters of one.
   The worker that stops withdraws series the other still reports, until the other's next check sets them again.
-  On two replayers with different settings the shared mismatch series alternates between the two counts.
+  On two replayers with different settings the shared mismatch series alternates between the two counts,
+  and on replayers of different streams every series alternates between the two streams' consumers.
+  A client sets up that pair by default:
+  `buildMirrorReplayWorker` puts the client's collector first in the options of the worker `WithMirrorReplayer` builds,
+  and `autoInjectMetricsAndLogger` hands it to a replay worker built without `WithWorkerMetrics`,
+  so the two share it unless one of them was given its own with `WithWorkerMetrics`.
 - A process that is denied the consumer-info read never sets a gauge: every check clears all four.
 - A process that is denied the read never logs an at-limit line, and one that loses the permission keeps its last state silently:
   the Debug line of the failed read is the only trace.
@@ -283,7 +295,7 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - cache lookup, creation and insert: `replay/nats.go` → `(*NATSReplayer).getOrCreateConsumer`
 - configuration written: `replay/nats.go` → `(*NATSReplayer).consumerConfig`
 - schedule and cache drop: `replay/nats.go` → `(*NATSReplayer).enableRetainedDelivery`;
-  `replay/nats_worker.go` → `newNATSWorkerWithConfig`, `redeliverySchedule`
+  `replay/nats_worker.go` → `newNATSWorkerWithConfig`, `redeliverySchedule`; `replay/worker.go` → `doubleWithin`
 - consumer check: `replay/nats.go` → `(*NATSReplayer).checkConsumer`, `differingConsumerSettings`,
   `(*NATSReplayer).workerConsumer`;
   `replay/nats_worker.go` → `(*natsBackend).checkConsumers`, `(*natsBackend).housekeepingPass`, `consumerCheckInterval`
@@ -291,6 +303,8 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
   `replay/nats_worker.go` → `(*natsBackend).reportConsumer`, `undeliveredCount`, `workerPriorities`, `(*natsBackend).start`;
   `replay/worker.go` → `(*WorkerConfig).consumerMetrics`, `(*WorkerConfig).resolveOptionalMetrics`;
   `types/replay_consumer_metrics.go` → `ReplayConsumerMetrics`
+- a client's collector on its workers: `mirror_dispatch.go` → `buildMirrorReplayWorker`;
+  `wiring.go` → `autoInjectMetricsAndLogger`
 - at-limit log: `replay/nats_worker.go` → `(*natsBackend).reportPendingLimit`, `atPendingLimit`, `(*natsBackend).checkConsumers`, `(*natsBackend).housekeep`,
   `consumerAtPendingLimitLog`, `consumerOffPendingLimitLog`, `pendingLimitSettings`
 - callers: `replay/nats.go` → `(*NATSReplayer).Dequeue`, `(*NATSReplayer).DequeueByPriority`, `(*NATSReplayer).checkDequeue`,

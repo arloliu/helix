@@ -1295,8 +1295,7 @@ A process that is denied the read exports none of the four series.
 
 A series is exported only while the latest read produced its value.
 It is absent after a failed read, for a consumer that does not exist, and after `Worker.Stop`,
-unless another worker in the process reports to the same collector:
-that worker publishes the series again at its next read.
+unless another worker reports to the same collector, as described below.
 A withdrawal takes effect for scrapes that begin after it; a scrape already in progress can still export the series.
 The mismatch series is also absent while this process has not written its own configuration to the consumer,
 which is the case until its first fetch from that consumer.
@@ -1305,6 +1304,22 @@ Absent means unknown, not zero.
 One failed read withdraws all four series of a consumer until the next read, 30 seconds later,
 so a rule on these series should tolerate a gap of at least that long,
 and an absence that lasts is itself the sign of a read that keeps failing.
+
+The series carry no label for the worker,
+so two NATS workers that report to one collector write the same series.
+On one replayer they read the same consumers,
+and a stopped worker's withdrawal lasts until the other's next read.
+On replayers of different streams each read overwrites the other's values.
+Give each such worker its own collector,
+or let only one of them report these gauges:
+give the others a collector that does not implement `types.ReplayConsumerMetrics`.
+Two `contrib/metrics/vm` collectors with the same prefix and cluster names still export series of the same name and labels.
+A client with `WithMetrics` wires two such workers to its collector by default
+when its replay worker and its mirror replay worker are NATS workers on replayers of different streams.
+It hands that collector to a worker passed to `WithReplayWorker` without `WithWorkerMetrics`,
+and to the worker `WithMirrorReplayer` builds,
+unless the worker options passed to `WithMirrorReplayer` include `WithWorkerMetrics`.
+Pass `WithWorkerMetrics` there to give the mirror worker a collector of its own.
 
 Every process on the stream reports the same consumer.
 Aggregate the pending count, the limit or the undelivered count across processes with `max by (cluster, priority)`, never with `sum`.
