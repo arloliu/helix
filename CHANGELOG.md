@@ -72,6 +72,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it logs one warning when the worker is built, and each fetch asks for the limit instead.
 - **`NATSReplayer.Dequeue` and `DequeueByPriority` return at most `MaxRequestBatch` messages**
   when `batchSize` is above the replayer's limit, where they failed with the server's `Exceeded MaxRequestBatch` error.
+- **A NATS worker built on a replayer whose `AckWait` is under 2s logs one warning when it is built.**
+  Nothing is rejected.
+  With so short an `AckWait` a message can be redelivered before the worker first marks it in progress.
+- **A `RetryBounded` NATS worker sends in-progress marks.**
+  It sent none outside a gate hold.
+  It now sends one for each fetched message, and one more for each message it still holds every third of `AckWait`.
+- **In-progress marks that fail are logged as one Debug line with their number**,
+  for each batch handed to the worker and each renewal, where every failed mark logged a line of its own.
+- **A NATS worker that holds a fetched batch behind a closed gate asks the gate every `PollInterval`.**
+  It asked at least every third of `AckWait` as well, which made a difference only for a `PollInterval` longer than that.
 
 ### Fixed
 
@@ -111,6 +121,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so the gauge froze for as long as a fetched batch waited behind a closed gate, or one attempt took.
   Each cluster's depth is now read once a second on a goroutine of its own.
   The gauge still changes only when a read succeeds.
+- **A NATS worker keeps a fetched batch in progress for as long as it holds it.**
+  Outside a gate hold, a message was marked in progress once, just before its own attempt,
+  and only under `RetryWhileRetained`.
+  A batch that took longer than `AckWait` was therefore redelivered while the worker was still working through it:
+  its messages were attempted twice, and under `RetryBounded` each had spent a delivery.
+  Every message of a batch is now marked when the batch is handed to the worker,
+  and the mark is renewed every third of `AckWait` on a goroutine per cluster until the message is settled,
+  under both retry policies.
+  A message the worker holds is redelivered only when no mark for it reaches the server for a whole `AckWait`.
+  The time before the hand-over is not covered:
+  the rest of the fetch, the decoding of the batch and any `WithOnCorruptMessage` callback it causes.
+  `AckWait` must still be longer than that, and every process that shares a stream must set the same `WithAckWait`.
 
 ## [1.12.0] — 2026-11-14
 

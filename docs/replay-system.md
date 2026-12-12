@@ -891,9 +891,9 @@ client-side timestamp, so storing one of them is correct.
 | `WithDuplicateWindow(d)` | server default (2m) | How long the stream remembers a message id, see [Message ids](#message-ids) |
 | `WithMaxAckPending(n)` | 1000 | Max unacked messages per consumer (backpressure) |
 | `WithMaxRequestBatch(n)` | 100 | Max batch size per pull request. `Dequeue`, `DequeueByPriority` and a worker's fetches ask for at most this many messages. Set the same value in every process that shares the stream, see below |
-| `WithAckWait(d)` | 30s | Time before unacked message is redelivered |
+| `WithAckWait(d)` | 30s | Time before an unacknowledged message is redelivered. A worker keeps what it has fetched marked in progress, so this need not cover the time a batch takes; 2s or more is recommended for a worker. Set the same value in every process that shares the stream, see below |
 | `WithMaxDeliver(n)` | 5 | Max delivery attempts before dropping message (`RetryBounded` only; `RetryWhileRetained` sets the consumer to unlimited deliveries) |
-| `WithOnCorruptMessage(fn)` | nil | Callback invoked with the decode error when a message that cannot be decoded is terminated |
+| `WithOnCorruptMessage(fn)` | nil | Callback invoked with the decode error when a message that cannot be decoded is terminated. A worker calls it inside the fetch, before the batch is handed over, so a callback that blocks delays the whole batch and can let its messages be redelivered |
 
 Every process that shares a stream must set the same `WithMaxRequestBatch`.
 The server enforces the limit stored on the shared consumers, which another process may have written,
@@ -901,6 +901,29 @@ while each replayer caps its requests at its own value.
 A replayer whose value is higher than the stored one has every request above the stored limit refused.
 A worker whose fetches are refused that way logs an error for each one,
 and replays nothing until the consumers carry a limit at or above the size of its requests again.
+
+Every process that shares a stream must set the same `WithAckWait` as well.
+The server applies the `AckWait` stored on the shared consumers,
+while each worker spaces its in-progress marks for its own value.
+A worker whose value is three times the stored one or more renews its marks too late to keep what it holds.
+
+A NATS worker does not need `AckWait` to cover the time a batch takes.
+When a fetched batch is handed to the worker, every message of it is marked in progress,
+and the worker renews the mark every third of `AckWait`, and never more often than every 10ms,
+until the message is settled.
+That holds under both retry policies,
+for a message waiting its turn, one parked behind a closed gate and one being executed.
+A held message is lost to a redelivery only when no mark for it reaches the server for a whole `AckWait`,
+as happens while the connection is down or the process is stalled.
+
+No mark covers the time before the hand-over:
+the rest of the fetch that delivered the message, the decoding of its batch,
+and every `WithOnCorruptMessage` callback the batch causes.
+A message whose `AckWait` runs out in that time is redelivered while the worker still holds it,
+so it is attempted twice, and under `RetryBounded` it has spent a delivery.
+Set `AckWait` to 2s or more for a worker; a worker built on a replayer with a shorter one logs a warning.
+The messages returned by a manual `Dequeue` or `DequeueByPriority` are not marked by anything,
+so for those `AckWait` must exceed the time the caller takes to settle a message.
 
 ### Worker Options
 
@@ -1195,6 +1218,8 @@ The replay worker consults a cluster gate before every execution attempt:
 AND. A gated cluster's payloads stay queued (memory) or server-side (NATS) without consuming an
 attempt or the retry window; a NATS batch already fetched is kept in progress rather than NAK'd, so a
 bounded consumer's delivery budget is never spent while gated.
+The marks that keep such a batch come from the worker's lease on everything it holds,
+renewed every third of `AckWait` whatever `PollInterval` is (see [NATSReplayer Options](#natsreplayer-options)).
 After a refusal, the next check of a held payload becomes due within `PollInterval`.
 That is a due time, not a time by which replay has resumed:
 on the memory worker the check is subject to the retained scheduler's progress,

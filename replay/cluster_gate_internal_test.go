@@ -63,9 +63,9 @@ func gatedNATSMessages(n int, progress *[]int, naks *atomic.Int32, mu *sync.Mute
 	return msgs
 }
 
-// TestNATSBackend_HoldsFetchedBatchWhileGated proves a gate that closes
-// after a fetch keeps every unprocessed message in progress and NAKs
-// nothing, then executes the whole batch once the gate opens.
+// TestNATSBackend_HoldsFetchedBatchWhileGated proves a gate that closes after a fetch keeps the batch with the worker:
+// nothing executes and nothing is NAK'd while it is closed, and the whole batch executes once it opens.
+// The hold itself sends no mark; a held batch is kept in progress by its cluster's lease.
 func TestNATSBackend_HoldsFetchedBatchWhileGated(t *testing.T) {
 	var mu sync.Mutex
 	progress := make([]int, 3)
@@ -92,17 +92,10 @@ func TestNATSBackend_HoldsFetchedBatchWhileGated(t *testing.T) {
 	done := make(chan struct{})
 	go func() { b.processMessages(t.Context(), msgs, false); close(done) }()
 
-	// Several hold intervals pass: every message is kept in progress
-	// (refreshed at most once per third of AckWait, so exactly once
-	// here) and nothing executes or is NAK'd.
+	// Several hold intervals pass: nothing executes or is NAK'd, and the hold loop marks nothing.
 	for range 3 {
 		ticks <- time.Time{}
 	}
-	mu.Lock()
-	for i, n := range progress {
-		require.Equal(t, 1, n, "message %d must be kept in progress, refreshed once per AckWait/3", i)
-	}
-	mu.Unlock()
 	require.Zero(t, executed.Load())
 	require.Zero(t, naks.Load(), "a gated message is never NAK'd, so its last delivery is not spent")
 
@@ -123,6 +116,8 @@ func TestNATSBackend_HoldsFetchedBatchWhileGated(t *testing.T) {
 	}
 	require.Equal(t, int32(3), executed.Load(), "the whole batch executes once the gate opens")
 	require.Zero(t, naks.Load())
+	// processMessages has returned, so nothing can still mark a message.
+	require.Equal(t, []int{0, 0, 0}, progress, "the hold loop sends no mark")
 }
 
 // TestNATSBackend_OpenGateReleasesWholeBatchWithoutPolling proves that a
@@ -188,43 +183,6 @@ func TestNATSBackend_OpenGateReleasesWholeBatchWithoutPolling(t *testing.T) {
 	require.Equal(t, int32(3), executed.Load(),
 		"a gate found open releases the whole batch, not one message per poll")
 	require.Zero(t, naks.Load())
-}
-
-// TestNATSBackend_HoldPollsWithinAckWait proves a gated batch is refreshed
-// at a fraction of AckWait even when PollInterval is longer than AckWait.
-func TestNATSBackend_HoldPollsWithinAckWait(t *testing.T) {
-	var mu sync.Mutex
-	progress := make([]int, 1)
-	var naks atomic.Int32
-	msgs := gatedNATSMessages(1, &progress, &naks, &mu)
-
-	cfg := newTestNATSBackendConfig()
-	cfg.PollInterval = time.Hour
-	WithClusterGate(func(types.ClusterID) bool { return false })(&cfg)
-	const ackWait = 30 * time.Second
-	waits := make(chan time.Duration, 1)
-	stop := make(chan struct{})
-	b := &natsBackend{
-		replayer: &NATSReplayer{config: NATSReplayerConfig{AckWait: ackWait}},
-		config:   &cfg,
-		stopCh:   stop,
-		backoffWait: func(d time.Duration) <-chan time.Time {
-			waits <- d
-
-			return nil // never fires; the test stops the worker
-		},
-	}
-
-	done := make(chan bool, 1)
-	go func() { done <- b.holdWhileGated(msgs) }()
-	select {
-	case d := <-waits:
-		require.LessOrEqual(t, d, ackWait/3, "the gate is polled at least once per third of AckWait")
-	case <-time.After(time.Second):
-		t.Fatal("holdWhileGated never waited")
-	}
-	close(stop)
-	require.False(t, <-done)
 }
 
 // TestNATSBackend_StopWhileGatedNaksTailOnce proves that stopping while a

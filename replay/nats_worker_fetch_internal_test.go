@@ -4,7 +4,10 @@ package replay
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
@@ -20,6 +23,30 @@ func enqueueNumbered(t *testing.T, replayer *NATSReplayer, n int) []string {
 	ids := make([]string, n)
 	for i := range n {
 		payload := numberedPayload(types.ClusterA, i)
+		ids[i] = payloadID(payload)
+		require.NoError(t, replayer.Enqueue(t.Context(), payload))
+	}
+
+	return ids
+}
+
+// distinctPayload returns numberedPayload(cluster, i) with the given priority and a query no other number has.
+// The stream drops a message whose identity it has already stored, so no two payloads of a test may be alike.
+func distinctPayload(cluster types.ClusterID, priority types.PriorityLevel, i int) types.ReplayPayload {
+	payload := numberedPayload(cluster, i)
+	payload.Query = fmt.Sprintf("INSERT INTO t%d (id) VALUES (?)", i)
+	payload.Priority = priority
+
+	return payload
+}
+
+// enqueueDistinct stores n payloads of one priority for cluster A, numbered from zero, and returns their identities in that order.
+func enqueueDistinct(t *testing.T, replayer *NATSReplayer, priority types.PriorityLevel, n int) []string {
+	t.Helper()
+
+	ids := make([]string, n)
+	for i := range n {
+		payload := distinctPayload(types.ClusterA, priority, i)
 		ids[i] = payloadID(payload)
 		require.NoError(t, replayer.Enqueue(t.Context(), payload))
 	}
@@ -169,4 +196,96 @@ func TestNATSWorker_BatchSizeAboveRequestLimitStillDrains(t *testing.T) {
 	worker.Stop()
 	require.ElementsMatch(t, stored, replayed.all(), "every message is replayed exactly once")
 	require.Len(t, logger.matching("warn", "WithBatchSize"), 1, "and the warning is not repeated")
+}
+
+// TestNATSWorker_HeldBatchIsNotRedelivered proves, against a server, that a batch stays the worker's for as long as it holds it:
+// with the first attempt blocked for longer than AckWait, a second reader on the same consumers finds nothing to fetch.
+// It shows the marks renewing a deadline on a server that answers.
+// It does not show that any AckWait survives a transport that stalls.
+func TestNATSWorker_HeldBatchIsNotRedelivered(t *testing.T) {
+	// The rows wait out a fixed hold each, so they run side by side, once the tests that measure a duration have finished.
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		ackWait       time.Duration
+		maxAckPending int // zero keeps the replayer's default
+		stored        int
+		held          int // how many of the stored messages the server hands the worker's first fetch
+		hold          time.Duration
+	}{
+		{name: "a whole backlog held past AckWait", ackWait: 2 * time.Second, stored: 6, held: 6, hold: 3 * time.Second},
+		{
+			// The lease is swept by a real ticker every 400ms here, and the consumer is full, so only a redelivery could be fetched.
+			name:    "a full consumer held past two AckWaits",
+			ackWait: 1200 * time.Millisecond, maxAckPending: 5, stored: 10, held: 5, hold: 2500 * time.Millisecond,
+		},
+	}
+	for _, tt := range tests {
+		for policyName, policy := range bothRetryPolicies {
+			t.Run(tt.name+", "+policyName, func(t *testing.T) {
+				t.Parallel()
+
+				const stream = "held-batch"
+				js := startNATSForTest(t)
+				opts := []NATSReplayerOption{WithAckWait(tt.ackWait)}
+				if tt.maxAckPending > 0 {
+					opts = append(opts, WithMaxAckPending(tt.maxAckPending))
+				}
+				replayer := newTestReplayer(t, js, stream, stream, opts...)
+				stored := enqueueDistinct(t, replayer, types.PriorityHigh, tt.stored)
+
+				entered := make(chan string, 1) // the identity of the payload the first attempt was given
+				release := make(chan struct{})
+				var first sync.Once
+				letGo := sync.OnceFunc(func() { close(release) })
+				worker := NewNATSWorker(replayer,
+					func(_ context.Context, payload types.ReplayPayload) error {
+						first.Do(func() {
+							entered <- payloadID(payload)
+							<-release
+						})
+
+						return nil
+					},
+					WithRetryPolicy(policy), WithBatchSize(100),
+				)
+
+				// The second reader shares the worker's consumers.
+				// A worker of the same policy is built on it and never started, so it asks for the consumer configuration the first one wrote.
+				// Both are built before the first worker starts: building a replayer updates the stream,
+				// and the server is not safe under the race detector when that overlaps a running worker creating its consumers.
+				second := newTestReplayer(t, js, stream, stream, opts...)
+				NewNATSWorker(second, func(context.Context, types.ReplayPayload) error { return nil }, WithRetryPolicy(policy))
+
+				stopOnCleanup(t, worker)
+				t.Cleanup(letGo) // registered after the join, so it runs before it
+				require.NoError(t, worker.Start())
+
+				select {
+				case id := <-entered:
+					require.Equal(t, stored[0], id, "the first attempt is for the oldest message")
+				case <-time.After(5 * time.Second):
+					t.Fatal("the first attempt never began")
+				}
+				// The first attempt begins only once its fetch has ended, so what the server counts as pending is the held batch.
+				consumer, err := js.Consumer(t.Context(), stream, workerConsumerName("high", types.ClusterA))
+				require.NoError(t, err)
+				info, err := consumer.Info(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, tt.held, info.NumAckPending, "the worker holds this many messages")
+
+				// An absence has no event to wait for: the batch is held for a fixed time, longer than AckWait.
+				time.Sleep(tt.hold)
+
+				got, err := second.DequeueByPriority(t.Context(), types.ClusterA, types.PriorityHigh, 100)
+				require.NoError(t, err)
+				redelivered := make([]string, len(got))
+				for i, msg := range got {
+					redelivered[i] = fmt.Sprintf("%s (delivery %d)", payloadID(msg.Payload), msg.DeliveryCount)
+				}
+				require.Empty(t, redelivered, "a message the worker still holds must not be delivered to another reader")
+			})
+		}
+	}
 }
