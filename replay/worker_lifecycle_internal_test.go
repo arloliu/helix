@@ -96,6 +96,25 @@ func TestWorker_StopBeforeStartIsANoOpAndStopIsTerminal(t *testing.T) {
 	stop("a Stop after a completed Stop must return")
 }
 
+// TestWorker_SetClusterNamesAppliesOnlyBeforeStart pins that the names set before Start are the ones the worker keeps:
+// a call while it runs or after Stop changes nothing.
+func TestWorker_SetClusterNamesAppliesOnlyBeforeStart(t *testing.T) {
+	worker := NewMemoryWorker(NewMemoryReplayer(WithQueueCapacity(1)), func(context.Context, types.ReplayPayload) error { return nil })
+	stopOnCleanup(t, worker)
+	before := types.ClusterNames{A: "east", B: "west"}
+
+	worker.SetClusterNames(before)
+	require.Equal(t, before, worker.config.ClusterNames, "a call before Start applies")
+
+	require.NoError(t, worker.Start())
+	worker.SetClusterNames(types.ClusterNames{A: "running-a", B: "running-b"})
+	require.Equal(t, before, worker.config.ClusterNames, "a call while the worker runs changes nothing")
+
+	awaitClosed(t, inBackground(worker.Stop), "Stop must return")
+	worker.SetClusterNames(types.ClusterNames{A: "stopped-a", B: "stopped-b"})
+	require.Equal(t, before, worker.config.ClusterNames, "a call after Stop changes nothing")
+}
+
 // TestWorker_StopAfterAFailedStartChangesNothing pins that Stop on a worker
 // whose Start failed neither marks it stopped nor hides its startup error.
 func TestWorker_StopAfterAFailedStartChangesNothing(t *testing.T) {
