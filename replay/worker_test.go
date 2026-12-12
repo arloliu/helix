@@ -709,6 +709,7 @@ func TestMemoryWorker_FailingPayloadDoesNotBlockHealthy(t *testing.T) {
 
 	var processedHealthy atomic.Int32
 	var failingAttempts atomic.Int32
+	var healthyDrops atomic.Int32
 
 	execute := func(_ context.Context, payload types.ReplayPayload) error {
 		// Cluster B = healthy; cluster A = always fails.
@@ -727,6 +728,11 @@ func TestMemoryWorker_FailingPayloadDoesNotBlockHealthy(t *testing.T) {
 		replay.WithRetryDelay(2*time.Second),
 		replay.WithMaxRetryDelay(2*time.Second),
 		replay.WithMaxAttempts(3),
+		replay.WithOnDrop(func(payload types.ReplayPayload, _ error) {
+			if payload.TargetCluster == types.ClusterB {
+				healthyDrops.Add(1)
+			}
+		}),
 	)
 
 	// Enqueue the failing payload first so it occupies the worker before
@@ -754,19 +760,23 @@ func TestMemoryWorker_FailingPayloadDoesNotBlockHealthy(t *testing.T) {
 	}, 500*time.Millisecond, 5*time.Millisecond,
 		"healthy payload must not be blocked behind a failing payload's retry backoff")
 
-	// The healthy payload succeeded and released its slot, so there is
-	// nothing left for the worker to dispatch a second time. The failing
-	// payload is still retrying, which is why the worker cannot be stopped
-	// here: the assertion below is a claim about what has happened by now.
-	require.Zero(t, replayer.PendingByCluster(types.ClusterB), "the healthy payload is settled")
-	assert.Equal(t, int32(1), processedHealthy.Load(), "the healthy payload runs once")
+	// Each cluster has its own dequeue loop,
+	// so the failing payload's first attempt can come after the healthy payload has run.
+	require.Eventually(t, func() bool {
+		return failingAttempts.Load() >= 1
+	}, 500*time.Millisecond, 5*time.Millisecond,
+		"the failing payload's first attempt must not wait either")
 
-	// Sanity: the failing payload's first attempt has run, but its
-	// retry attempts (which would take 2+ seconds with the backoff
-	// configured) have NOT yet run.
+	// Stop joins the worker goroutines and drops whatever is still queued through OnDrop,
+	// so the counts below can no longer move.
+	// The executor returning is not yet the payload being settled,
+	// so a count sampled before the join can still see the healthy payload in flight.
+	worker.Stop()
+	assert.Zero(t, healthyDrops.Load(), "the healthy payload is settled, not left for Stop to drop")
+	assert.Equal(t, int32(1), processedHealthy.Load(), "the healthy payload runs once")
 	assert.Equal(t, int32(1), failingAttempts.Load(),
-		"failing payload should have attempted exactly once before healthy ran; "+
-			"if this is >1 the dequeue loop blocked on retry sleep")
+		"the failing payload's retries wait out the 2s backoff; "+
+			"if this is >1 the backoff did not hold them")
 }
 
 // TestMemoryWorker_RetryPoolSaturationDropsImmediately verifies that
