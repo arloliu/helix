@@ -1219,6 +1219,13 @@ and low priority durable consumers. NATS work-queue streams require consumers
 for the same messages to be non-overlapping. The built-in `NATSWorker` uses
 `DequeueByPriority()` exclusively.
 
+While no `RetryWhileRetained` worker has been built on a replayer,
+a consumer it creates for a manual `DequeueByPriority()` carries `WithMaxDeliver` as its delivery limit.
+Building such a worker on the same replayer afterwards makes the replayer write the consumer again,
+at the next fetch from it,
+with unlimited deliveries and that worker's redelivery schedule.
+Until that fetch the consumer keeps the earlier limit.
+
 ---
 
 ### 9. Hold Replay Back per Cluster

@@ -7,9 +7,9 @@ status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
   - {resource: replay/nats_worker.go, digest: sha256:ca70296f8f17de9b, revision: 9416532}
-  - {resource: replay/nats.go, digest: sha256:53cc57280362eebd, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:a1f4ae0c2c369c94, revision: 2075478}
   - {resource: replay/worker.go, digest: sha256:43a7656fc7e8067d, revision: 2075478}
-  - {resource: replay/validation.go, digest: sha256:04bb4d5ed1d72820, revision: 9416532}
+  - {resource: replay/validation.go, digest: sha256:0dceffa4ce6be338, revision: 2075478}
 ---
 
 # What it does
@@ -69,7 +69,7 @@ The size of the request is decided in one place, `fetchReplayMessages`,
 which `Dequeue`, `DequeueByPriority` and the worker's `pull` all end in.
 It passes the requested size through `cappedBatch` before it calls the consumer's `Fetch`.
 `cappedBatch` lowers a request to the replayer's `MaxRequestBatch` when that is positive.
-The value is the replayer's local configuration, the one `getOrCreateConsumer` creates its consumers with.
+The value is the replayer's local configuration, the one `consumerConfig` writes to its consumers.
 It is not read back from the consumer, so a limit another process wrote to the shared durable is not seen.
 A limit of zero lowers nothing.
 `NewNATSReplayer` refuses zero, so that arm is reached only by a replayer built as a struct literal,
@@ -223,7 +223,7 @@ The last delivery is terminated, which is what frees its place in the consumer's
 # Where to look
 
 - request cap: `replay/nats.go` → `(*NATSReplayer).cappedBatch`, `(*NATSReplayer).fetchReplayMessages`
-- consumer limit at creation: `replay/nats.go` → `(*NATSReplayer).getOrCreateConsumer`
+- consumer limit as written: `replay/nats.go` → `(*NATSReplayer).consumerConfig`
 - construction check: `replay/validation.go` → `validateNATSBatchSize`
 - reject and warn: `replay/nats_worker.go` → `NewNATSWorkerChecked`, `NewNATSWorker`
 - the pulls of one pass: `replay/nats_worker.go` → `(*natsBackend).start`, `(*natsBackend).dequeueWithPriority`,

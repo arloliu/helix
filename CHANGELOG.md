@@ -185,6 +185,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and only then begin the publish that `WithPublishTimeout` bounds.
   The three calls now read the closed state without the lock.
   Every fetch, `Close` and building a `RetryWhileRetained` worker on the replayer still wait for a creation in flight.
+- **A NATS consumer created before a `RetryWhileRetained` worker was built no longer keeps its delivery limit.**
+  A replayer that had already fetched through a manual `DequeueByPriority` had created that consumer then,
+  with `WithMaxDeliver` as the delivery limit, and went on using it as created.
+  Under a `RetryWhileRetained` worker built on that replayer afterwards,
+  the server stopped delivering a message once it had been delivered that many times:
+  unless the worker had dropped the message itself by then, no further attempt ran and `OnDrop` was never called for it.
+  Building such a worker now makes the replayer write each of its consumers again at the next fetch from it,
+  with unlimited deliveries and the worker's redelivery schedule.
+  Until that fetch a consumer keeps its earlier limit.
+  Every `RetryWhileRetained` worker built on a replayer causes that one write per consumer,
+  a second worker on the same replayer included, and the schedule written is that of the worker built last.
 
 ## [1.12.0] — 2026-11-14
 

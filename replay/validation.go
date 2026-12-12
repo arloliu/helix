@@ -157,9 +157,9 @@ func validateNATSReplayerConfigForChecked(config NATSReplayerConfig) error {
 
 // validateNATSRetryBudget reports the option error a NATS worker's delivery
 // budget produces.
-// Under [RetryBounded] the consumer's MaxDeliver is that budget, so it must
-// be positive; under [RetryWhileRetained] the worker overwrites it with -1
-// (unlimited) before any consumer is created, so any value is accepted.
+// Under [RetryBounded] the consumer's MaxDeliver is that budget, so it must be positive.
+// Under [RetryWhileRetained] the replayer writes -1 (unlimited) to its consumers instead once the worker is built,
+// so any value is accepted.
 func validateNATSRetryBudget(policy ReplayRetryPolicy, replayer *NATSReplayer) error {
 	if policy != RetryBounded || replayer == nil || replayer.config.MaxDeliver > 0 {
 		return nil
