@@ -8,7 +8,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/VictoriaMetrics/metrics"
 	"github.com/stretchr/testify/require"
@@ -30,6 +33,7 @@ import (
 //	func(cluster, seconds float64) histogram       -> histogramClusterRecorderCases
 //	func(n int) 1 series, += n                     -> addRecorderCases
 //	func(fromCluster, toCluster)                   -> TestCollector_IncFailoverTotal (the only one of this shape)
+//	func(cluster, priority, int) 1 gauge a Clear method removes -> consumerGaugeRecorderCases
 //
 // Every table row also needs its metric to be exercised in
 // TestCollector_WithPrefixRenamesEveryEmittedSeries and, if the recorder
@@ -45,10 +49,10 @@ import (
 // changed parameter type) does not fail a build anywhere else;
 // it just makes that assertion stop matching, and the metric it guards
 // silently stops being emitted.
-// Two of these (types.SessionRefreshMetrics, types.MirrorMetrics) are also
-// asserted next to the code they describe, at vm.go:837 and vm.go:947;
-// this block is what pins the other thirteen, and is the single place a
-// reader checks for the full set.
+// Two of these (types.SessionRefreshMetrics, types.MirrorMetrics) are also asserted next to the code they describe,
+// at vm.go:946 and vm.go:1056;
+// this block is what pins the other fourteen,
+// and is the single place a reader checks for the full set.
 var (
 	_ types.MetricsCollector      = (*Collector)(nil)
 	_ types.AdaptiveWriteMetrics  = (*Collector)(nil)
@@ -61,6 +65,7 @@ var (
 	_ types.ReadRouteMetrics      = (*Collector)(nil)
 	_ types.RecoveryProbeMetrics  = (*Collector)(nil)
 	_ types.ReplayBacklogMetrics  = (*Collector)(nil)
+	_ types.ReplayConsumerMetrics = (*Collector)(nil)
 	_ types.ReplayStreamMetrics   = (*Collector)(nil)
 	_ types.SessionRefreshMetrics = (*Collector)(nil)
 	_ types.StrictMetrics         = (*Collector)(nil)
@@ -565,18 +570,250 @@ func TestCollector_IncFailoverTotal(t *testing.T) {
 	})
 }
 
+// consumerGaugeRecorderCase is a table row for one gauge of the optional types.ReplayConsumerMetrics.
+// Unlike every other gauge of the package,
+// its series exists only between a set call and the clear call that follows it.
+type consumerGaugeRecorderCase struct {
+	name   string // the setter, which is the name the coverage guard lists
+	metric string
+	set    func(c *Collector, cluster types.ClusterID, priority types.PriorityLevel, value int)
+	clear  func(c *Collector, cluster types.ClusterID, priority types.PriorityLevel)
+}
+
+// consumerGaugeRecorderCases names each setter with its clear method.
+// The coverage guard's name pattern does not match a method that begins with Clear,
+// so this table is the only place the four clear methods are listed.
+var consumerGaugeRecorderCases = []consumerGaugeRecorderCase{
+	{
+		name: "SetReplayConsumerAckPending", metric: "replay_consumer_ack_pending",
+		set: (*Collector).SetReplayConsumerAckPending, clear: (*Collector).ClearReplayConsumerAckPending,
+	},
+	{
+		name: "SetReplayConsumerMaxAckPending", metric: "replay_consumer_max_ack_pending",
+		set: (*Collector).SetReplayConsumerMaxAckPending, clear: (*Collector).ClearReplayConsumerMaxAckPending,
+	},
+	{
+		name: "SetReplayConsumerUndelivered", metric: "replay_consumer_undelivered",
+		set: (*Collector).SetReplayConsumerUndelivered, clear: (*Collector).ClearReplayConsumerUndelivered,
+	},
+	{
+		name: "SetReplayConsumerConfigMismatch", metric: "replay_consumer_config_mismatch",
+		set: (*Collector).SetReplayConsumerConfigMismatch, clear: (*Collector).ClearReplayConsumerConfigMismatch,
+	},
+}
+
+// consumerSeries formats the series of one consumer gauge.
+func consumerSeries(metric string, cluster types.ClusterID, priority string) string {
+	return clusterDimSeries(metric, cluster, "priority", priority)
+}
+
+// TestCollector_ConsumerGaugesAreExportedOnlyWhileSet walks one series of each consumer gauge through its whole life:
+// absent before the first value, created by a set call, updated by the next,
+// removed by a clear call and created again by the set call after it.
+// Every step compares the whole scrape, names and values, with the scrape before it.
+// assertOnlyExpectedSeriesChanged cannot stand in for that:
+// it reads a missing series as zero, so it would not see a series appear or disappear at zero.
+func TestCollector_ConsumerGaugesAreExportedOnlyWhileSet(t *testing.T) {
+	for _, tc := range consumerGaugeRecorderCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newRecorderCollector()
+			// Series that hold a value of their own, so one the recorder disturbed would show.
+			c.SetReplayQueueDepth(types.ClusterA, 5)
+			c.IncReadTotal(types.ClusterB)
+
+			want := scrapeSeries(t, c)
+			require.Empty(t, consumerSeriesIn(want), "no consumer series exists before its first value")
+
+			high := consumerSeries(tc.metric, types.ClusterA, "high")
+			tc.set(c, types.ClusterA, types.PriorityHigh, 7)
+			want[high] = 7
+			require.Equal(t, want, scrapeSeries(t, c), "the first value creates the series")
+			// The series is registered with the function that reads its value, so it never exists without one:
+			// a gauge registered that way refuses a value set on it afterwards.
+			require.Panics(t, func() { c.set.GetOrCreateGauge(high, nil).Set(1) },
+				"the series must be registered together with its value, not registered first and set afterwards")
+
+			tc.set(c, types.ClusterA, types.PriorityHigh, 9)
+			want[high] = 9
+			require.Equal(t, want, scrapeSeries(t, c), "a second value updates the same series")
+
+			// A consumer without a pending limit is reported with the limit the server holds, which is not positive.
+			tc.set(c, types.ClusterA, types.PriorityHigh, -1)
+			want[high] = -1
+			require.Equal(t, want, scrapeSeries(t, c))
+
+			// The other consumers, and the other three gauges of this one.
+			tc.set(c, types.ClusterA, types.PriorityLow, 3)
+			want[consumerSeries(tc.metric, types.ClusterA, "low")] = 3
+			tc.set(c, types.ClusterB, types.PriorityHigh, 4)
+			want[consumerSeries(tc.metric, types.ClusterB, "high")] = 4
+			for _, other := range consumerGaugeRecorderCases {
+				if other.name != tc.name {
+					other.set(c, types.ClusterA, types.PriorityHigh, 2)
+					want[consumerSeries(other.metric, types.ClusterA, "high")] = 2
+				}
+			}
+			require.Equal(t, want, scrapeSeries(t, c))
+
+			tc.clear(c, types.ClusterA, types.PriorityHigh)
+			delete(want, high)
+			require.Equal(t, want, scrapeSeries(t, c), "a clear call removes that series and no other")
+
+			require.NotPanics(t, func() {
+				tc.clear(c, types.ClusterB, types.PriorityLow)  // never set
+				tc.clear(c, types.ClusterA, types.PriorityHigh) // already cleared
+			})
+			require.Equal(t, want, scrapeSeries(t, c), "a clear call for a series that is not exported changes nothing")
+
+			tc.set(c, types.ClusterA, types.PriorityHigh, 11)
+			want[high] = 11
+			require.Equal(t, want, scrapeSeries(t, c), "a value after a clear call creates the series again")
+		})
+	}
+}
+
+// TestCollector_ConsumerGaugeScrapeInProgressKeepsTheValueItStartedWith pins a scrape that overlaps a clear call and a set call:
+// for that series it exports the value it had when the scrape began, and neither the later value nor a zero.
+func TestCollector_ConsumerGaugeScrapeInProgressKeepsTheValueItStartedWith(t *testing.T) {
+	for _, tc := range consumerGaugeRecorderCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newRecorderCollector()
+			series := consumerSeries(tc.metric, types.ClusterA, "high")
+			tc.set(c, types.ClusterA, types.PriorityHigh, 4)
+
+			// A scrape writes its series in the order of their names, after it has copied the list of them.
+			// So a gauge whose name sorts before every other, and whose value blocks, holds a scrape just after that copy.
+			// It blocks only the first scrape that reaches it.
+			reached, released := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(released) })
+			t.Cleanup(release)
+			var first sync.Once
+			c.set.NewGauge("a_gauge_that_holds_one_scrape", func() float64 {
+				first.Do(func() {
+					close(reached)
+					<-released
+				})
+
+				return 1
+			})
+
+			held := make(chan string, 1)
+			go func() {
+				var buf bytes.Buffer
+				c.WritePrometheus(&buf)
+				held <- buf.String()
+			}()
+			await(t, reached, "the scrape never reached the gauge that holds it")
+
+			changed := make(chan struct{})
+			go func() {
+				defer close(changed)
+				tc.clear(c, types.ClusterA, types.PriorityHigh)
+				tc.set(c, types.ClusterA, types.PriorityHigh, 5)
+			}()
+			await(t, changed, "a clear call and a set call waited for the scrape in progress")
+			release()
+			text := await(t, held, "the held scrape never finished")
+			require.Equal(t, map[string]float64{series: 4}, consumerSeriesIn(parseSeries(t, text)),
+				"the scrape in progress exports the value the series had when it began")
+			require.Equal(t, map[string]float64{series: 5}, consumerSeriesIn(scrapeSeries(t, c)),
+				"a scrape that begins afterwards exports the value set last")
+		})
+	}
+}
+
+// consumerSeriesIn returns the consumer gauge series of a scrape.
+func consumerSeriesIn(scrape map[string]float64) map[string]float64 {
+	out := make(map[string]float64)
+	for name, value := range scrape {
+		if strings.Contains(name, "_replay_consumer_") {
+			out[name] = value
+		}
+	}
+
+	return out
+}
+
+// await returns what ch delivers, or the zero value once ch is closed, and fails the test with msg when neither happens.
+func await[T any](t *testing.T, ch <-chan T, msg string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal(msg)
+
+		panic("unreachable")
+	}
+}
+
+// TestCollector_ConsumerGaugeExportsOnlyPublishedValuesUnderConcurrency is stress coverage beside the two tests above,
+// which pin the same property on the shape of the code.
+// It sets, clears and scrapes one series from separate goroutines,
+// and every value a scrape holds for the series must be one that was set,
+// never the zero of a series registered before its value.
+// It depends on the scheduler, so a broken collector can pass a run of it;
+// under the race detector it also covers the collector's own state.
+func TestCollector_ConsumerGaugeExportsOnlyPublishedValuesUnderConcurrency(t *testing.T) {
+	const (
+		wantSeen  = 200     // scrapes that held the series, after which every goroutine stops
+		maxRounds = 200_000 // per setter; reached only by a collector that all but never exports the series
+	)
+	c := newRecorderCollector()
+	series := consumerSeries("replay_consumer_config_mismatch", types.ClusterA, "high")
+
+	var seen atomic.Int64
+	var wg sync.WaitGroup
+	for setter := range 2 {
+		wg.Go(func() {
+			for i := 0; i < maxRounds && seen.Load() < wantSeen; i++ {
+				c.SetReplayConsumerConfigMismatch(types.ClusterA, types.PriorityHigh, 1+(i+setter)%5)
+				if i%3 == 0 {
+					c.ClearReplayConsumerConfigMismatch(types.ClusterA, types.PriorityHigh)
+				}
+			}
+		})
+	}
+	var settersDone atomic.Bool
+	var scrapers sync.WaitGroup
+	exported := make([][]string, 2)
+	for scraper := range exported {
+		scrapers.Go(func() {
+			for !settersDone.Load() {
+				var buf bytes.Buffer
+				c.WritePrometheus(&buf)
+				for line := range strings.SplitSeq(buf.String(), "\n") {
+					if value, ok := strings.CutPrefix(line, series+" "); ok {
+						exported[scraper] = append(exported[scraper], value)
+						seen.Add(1)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	settersDone.Store(true)
+	scrapers.Wait()
+
+	require.GreaterOrEqual(t, seen.Load(), int64(wantSeen), "the scrapes held the series too rarely to say anything about it")
+	for _, values := range exported {
+		for _, value := range values {
+			require.Contains(t, []string{"1", "2", "3", "4", "5"}, value, "a scrape exported a value that was never set")
+		}
+	}
+}
+
 // TestCollector_WithPrefixRenamesEveryEmittedSeries shows what a scrape
 // actually keys on: every series carries the configured prefix, not just
 // one sampled metric.
 //
-// Seven recorders build their series name with fmt.Sprintf against
-// c.prefix at call time instead of going through a struct field New()
-// pre-created (IncCircuitBreakerProbe, IncReplayWorkerDropped,
-// IncReplayCorrupt, IncReplayTermFailed, IncWriteFlapping,
-// AddReplayEvicted, AddMirrorDrainDropped); their series simply do not
-// exist in a scrape until called, so a hardcoded "helix" literal inside
-// one of them cannot be caught unless the test calls it.
-// All seven are called here for exactly that reason.
+// Eleven recorders build their series name with fmt.Sprintf against c.prefix at call time,
+// instead of going through a struct field New() pre-created:
+// IncCircuitBreakerProbe, IncReplayWorkerDropped, IncReplayCorrupt, IncReplayTermFailed, IncWriteFlapping,
+// AddReplayEvicted, AddMirrorDrainDropped and the four setters of consumerGaugeRecorderCases.
+// Their series simply do not exist in a scrape until called,
+// so a hardcoded "helix" literal inside one of them cannot be caught unless the test calls it.
+// All eleven are called here for exactly that reason.
 func TestCollector_WithPrefixRenamesEveryEmittedSeries(t *testing.T) {
 	c := New(WithMetricsSet(metrics.NewSet()), WithPrefix("myapp"))
 	c.IncReadTotal(types.ClusterA)
@@ -589,9 +826,15 @@ func TestCollector_WithPrefixRenamesEveryEmittedSeries(t *testing.T) {
 	c.IncWriteFlapping(types.ClusterA)
 	c.AddReplayEvicted(1)
 	c.AddMirrorDrainDropped(1)
+	for _, tc := range consumerGaugeRecorderCases {
+		tc.set(c, types.ClusterA, types.PriorityHigh, 1)
+	}
 
 	series := scrapeSeries(t, c)
 	require.NotEmpty(t, series)
+	for _, tc := range consumerGaugeRecorderCases {
+		require.Contains(t, series, `myapp_`+tc.metric+`{cluster="A",priority="high"}`)
+	}
 	for name := range series {
 		require.True(t, strings.HasPrefix(name, "myapp_"),
 			"series %q must carry the configured prefix, not the default", name)
@@ -604,15 +847,19 @@ func TestCollector_WithPrefixRenamesEveryEmittedSeries(t *testing.T) {
 // a scrape keys on: the cluster label value, not just the metric name.
 // IncReplayCorrupt is included because it is one of the lazy recorders
 // that builds its label with c.clusterNames.Name(cluster) at call time
-// (vm.go:750) rather than through a field New() pre-created with the
+// (vm.go:762) rather than through a field New() pre-created with the
 // configured names baked in; a hardcoded "A"/"B" there needs its own
 // cluster-scoped call to surface.
+// SetReplayConsumerAckPending stands for the four consumer gauges,
+// which build their label the same way through one shared function.
 func TestCollector_WithClusterNamesChangesLabelValues(t *testing.T) {
 	c := New(WithMetricsSet(metrics.NewSet()), WithClusterNames(types.ClusterNames{A: "us_east", B: "us_west"}))
 	c.IncReadTotal(types.ClusterA)
 	c.IncReadTotal(types.ClusterB)
 	c.IncReplayCorrupt(types.ClusterA)
 	c.IncReplayCorrupt(types.ClusterB)
+	c.SetReplayConsumerAckPending(types.ClusterA, types.PriorityHigh, 1)
+	c.SetReplayConsumerAckPending(types.ClusterB, types.PriorityLow, 1)
 
 	series := scrapeSeries(t, c)
 	require.Contains(t, series, `helix_read_total{cluster="us_east"}`)
@@ -623,6 +870,10 @@ func TestCollector_WithClusterNamesChangesLabelValues(t *testing.T) {
 	require.Contains(t, series, `helix_replay_corrupt_total{cluster="us_west"}`)
 	require.NotContains(t, series, `helix_replay_corrupt_total{cluster="A"}`)
 	require.NotContains(t, series, `helix_replay_corrupt_total{cluster="B"}`)
+	require.Contains(t, series, `helix_replay_consumer_ack_pending{cluster="us_east",priority="high"}`)
+	require.Contains(t, series, `helix_replay_consumer_ack_pending{cluster="us_west",priority="low"}`)
+	require.NotContains(t, series, `helix_replay_consumer_ack_pending{cluster="A",priority="high"}`)
+	require.NotContains(t, series, `helix_replay_consumer_ack_pending{cluster="B",priority="low"}`)
 }
 
 // TestCollector_NewRegistersGloballyWhenNoSetProvided covers the branch
@@ -693,6 +944,9 @@ func testedRecorderNames() map[string]bool {
 		names[c.name] = true
 	}
 	names["IncFailoverTotal"] = true
+	for _, c := range consumerGaugeRecorderCases {
+		names[c.name] = true
+	}
 
 	return names
 }

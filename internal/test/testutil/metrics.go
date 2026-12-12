@@ -64,6 +64,11 @@ type TestMetricsCollector struct {
 	ReplayTermFailed map[types.ClusterID]int64
 	ReplayEvicted    int64
 
+	// Replay consumer (optional types.ReplayConsumerMetrics):
+	// the value last set for each gauge of each consumer.
+	// A clear call removes the entry.
+	ReplayConsumerGauges map[ReplayConsumerGauge]int
+
 	// Drain mode
 	ClusterDraining  map[types.ClusterID]bool
 	DrainModeEntered map[types.ClusterID]int64
@@ -119,6 +124,7 @@ func NewTestMetricsCollector() *TestMetricsCollector {
 		CircuitBreakerProbes:    make(map[types.ClusterID]map[string]int64),
 		WriteFlapping:           make(map[types.ClusterID]int64),
 		ReplayTermFailed:        make(map[types.ClusterID]int64),
+		ReplayConsumerGauges:    make(map[ReplayConsumerGauge]int),
 		ReplayDuration:          make(map[types.ClusterID][]float64),
 		ClusterDraining:         make(map[types.ClusterID]bool),
 		DrainModeEntered:        make(map[types.ClusterID]int64),
@@ -444,6 +450,90 @@ func (m *TestMetricsCollector) GetReplayOldestAge(cluster types.ClusterID) float
 var _ types.ReplayBacklogMetrics = (*TestMetricsCollector)(nil)
 
 // ----------------------
+// Replay consumer (optional types.ReplayConsumerMetrics)
+// ----------------------
+
+// The gauges of a worker consumer, as [ReplayConsumerGauge] names them.
+const (
+	ReplayConsumerAckPending     = "ack_pending"
+	ReplayConsumerMaxAckPending  = "max_ack_pending"
+	ReplayConsumerUndelivered    = "undelivered"
+	ReplayConsumerConfigMismatch = "config_mismatch"
+)
+
+// ReplayConsumerGauge names one gauge of one worker consumer.
+type ReplayConsumerGauge struct {
+	Cluster  types.ClusterID
+	Priority types.PriorityLevel
+	Gauge    string
+}
+
+func (m *TestMetricsCollector) setReplayConsumerGauge(cluster types.ClusterID, priority types.PriorityLevel, gauge string, value int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ReplayConsumerGauges[ReplayConsumerGauge{Cluster: cluster, Priority: priority, Gauge: gauge}] = value
+}
+
+func (m *TestMetricsCollector) clearReplayConsumerGauge(cluster types.ClusterID, priority types.PriorityLevel, gauge string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.ReplayConsumerGauges, ReplayConsumerGauge{Cluster: cluster, Priority: priority, Gauge: gauge})
+}
+
+// SetReplayConsumerAckPending implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) SetReplayConsumerAckPending(cluster types.ClusterID, priority types.PriorityLevel, pending int) {
+	m.setReplayConsumerGauge(cluster, priority, ReplayConsumerAckPending, pending)
+}
+
+// ClearReplayConsumerAckPending implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) ClearReplayConsumerAckPending(cluster types.ClusterID, priority types.PriorityLevel) {
+	m.clearReplayConsumerGauge(cluster, priority, ReplayConsumerAckPending)
+}
+
+// SetReplayConsumerMaxAckPending implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) SetReplayConsumerMaxAckPending(cluster types.ClusterID, priority types.PriorityLevel, limit int) {
+	m.setReplayConsumerGauge(cluster, priority, ReplayConsumerMaxAckPending, limit)
+}
+
+// ClearReplayConsumerMaxAckPending implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) ClearReplayConsumerMaxAckPending(cluster types.ClusterID, priority types.PriorityLevel) {
+	m.clearReplayConsumerGauge(cluster, priority, ReplayConsumerMaxAckPending)
+}
+
+// SetReplayConsumerUndelivered implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) SetReplayConsumerUndelivered(cluster types.ClusterID, priority types.PriorityLevel, undelivered int) {
+	m.setReplayConsumerGauge(cluster, priority, ReplayConsumerUndelivered, undelivered)
+}
+
+// ClearReplayConsumerUndelivered implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) ClearReplayConsumerUndelivered(cluster types.ClusterID, priority types.PriorityLevel) {
+	m.clearReplayConsumerGauge(cluster, priority, ReplayConsumerUndelivered)
+}
+
+// SetReplayConsumerConfigMismatch implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) SetReplayConsumerConfigMismatch(cluster types.ClusterID, priority types.PriorityLevel, fields int) {
+	m.setReplayConsumerGauge(cluster, priority, ReplayConsumerConfigMismatch, fields)
+}
+
+// ClearReplayConsumerConfigMismatch implements the optional types.ReplayConsumerMetrics.
+func (m *TestMetricsCollector) ClearReplayConsumerConfigMismatch(cluster types.ClusterID, priority types.PriorityLevel) {
+	m.clearReplayConsumerGauge(cluster, priority, ReplayConsumerConfigMismatch)
+}
+
+// GetReplayConsumerGauge returns the value last set for one gauge of a worker consumer,
+// and whether the gauge holds one: a gauge that was never set, or was cleared since, holds none.
+func (m *TestMetricsCollector) GetReplayConsumerGauge(cluster types.ClusterID, priority types.PriorityLevel, gauge string) (int, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	value, held := m.ReplayConsumerGauges[ReplayConsumerGauge{Cluster: cluster, Priority: priority, Gauge: gauge}]
+
+	return value, held
+}
+
+// Compile-time assertion that TestMetricsCollector implements the optional types.ReplayConsumerMetrics interface.
+var _ types.ReplayConsumerMetrics = (*TestMetricsCollector)(nil)
+
+// ----------------------
 // Cluster Health
 // ----------------------
 
@@ -676,6 +766,7 @@ func (m *TestMetricsCollector) Reset() {
 	m.ReplayDuration = make(map[types.ClusterID][]float64)
 	m.ReplayOldestAge = make(map[types.ClusterID]float64)
 	m.ReplayWorkerDropped = make(map[types.ClusterID]map[string]int64)
+	m.ReplayConsumerGauges = make(map[ReplayConsumerGauge]int)
 	m.ClusterDraining = make(map[types.ClusterID]bool)
 	m.DrainModeEntered = make(map[types.ClusterID]int64)
 	m.DrainModeExited = make(map[types.ClusterID]int64)

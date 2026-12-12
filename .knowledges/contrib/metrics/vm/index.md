@@ -14,7 +14,7 @@ Metric contracts belong to `types`; client behavior that produces metrics belong
 
 # Entries
 
-* None yet.
+* [Series created on first use](/contrib/metrics/vm/first-use-series.md) - which series the collector registers at a recorder's first call, how the four replay consumer gauges are registered so none is exported before its value, and that they are the only series it removes.
 
 # Entry points
 

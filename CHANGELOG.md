@@ -48,6 +48,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   See [One Configuration per Stream](docs/replay-system.md#11-one-configuration-per-stream),
   and [Messages Stay in the Stream and Are Never Delivered](docs/replay-system.md#messages-stay-in-the-stream-and-are-never-delivered)
   for the messages a finite delivery limit left behind.
+- **A NATS worker exports the state of its consumers as four gauges.**
+  `types.ReplayConsumerMetrics` is a new optional `MetricsCollector` interface, implemented by `contrib/metrics/vm`:
+  `{prefix}_replay_consumer_ack_pending{cluster,priority}`,
+  `{prefix}_replay_consumer_max_ack_pending{cluster,priority}`,
+  `{prefix}_replay_consumer_undelivered{cluster,priority}`
+  and `{prefix}_replay_consumer_config_mismatch{cluster,priority}`.
+  A NATS worker sets them from the consumer read it makes at start and every 30 seconds,
+  which needs permission to request consumer info on the stream.
+  A process that is denied the read exports none of the four, and each of its reads costs what the entry above describes.
+  A series is absent while the worker has no current value for it:
+  the collector removes it, and absent means unknown, not zero.
+  Every process on a stream reports the same consumers, so aggregate across processes with `max`, never with `sum`.
+  The eight methods are the whole interface:
+  a hand-written collector receives the gauges once it implements all eight.
+  See [Monitor Replay Queue Depth](docs/replay-system.md#5-monitor-replay-queue-depth).
 
 ### Changed
 

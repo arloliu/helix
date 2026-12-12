@@ -6,11 +6,11 @@ tags: [replay, drain, worker, degraded]
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/worker.go, digest: sha256:49efc2d77a554cdf, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:75ac0ed8cdc6f557, revision: 2075478}
   - {resource: replay/memory_worker.go, digest: sha256:7d991eff87fff77b, revision: 9416532}
   - {resource: replay/memory_retained.go, digest: sha256:1f89f1568b1bec61, revision: 9416532}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
-  - {resource: replay/nats_worker.go, digest: sha256:6cc23b12eb6bc276, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:8757e09e35dc3f17, revision: 2075478}
   - {resource: wiring.go, digest: sha256:e1c21ce777574c9b, revision: 9416532}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 6d03193}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 6d03193}

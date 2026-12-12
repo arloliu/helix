@@ -119,8 +119,10 @@ type WorkerConfig struct {
 
 	// backlog is Metrics narrowed to the optional backlog interface, or a
 	// no-op collector when Metrics does not implement it.
-	backlog types.ReplayBacklogMetrics
-	stream  types.ReplayStreamMetrics
+	// stream and consumer are the same for their interfaces.
+	backlog  types.ReplayBacklogMetrics
+	stream   types.ReplayStreamMetrics
+	consumer types.ReplayConsumerMetrics
 
 	// metricsExplicit is true when WithWorkerMetrics was called by the
 	// caller. Used by [Worker.MetricsConfigured] so a parent (e.g. the
@@ -703,16 +705,29 @@ func (w *Worker) BackendType() string {
 	return w.backend.backendType()
 }
 
-// resolveOptionalMetrics narrows Metrics to the optional backlog and
-// stream interfaces once so the workers can report without a type
-// assertion per payload.
+// resolveOptionalMetrics narrows Metrics to the optional backlog, stream and consumer interfaces once,
+// so the workers can report without a type assertion per payload.
 // It clears what an earlier call resolved first:
 // each accessor returns its resolved value before it looks at Metrics,
 // so a collector set since then would otherwise never be asked.
 func (c *WorkerConfig) resolveOptionalMetrics() {
-	c.backlog, c.stream = nil, nil
+	c.backlog, c.stream, c.consumer = nil, nil, nil
 	c.backlog = c.backlogMetrics()
 	c.stream = c.streamMetrics()
+	c.consumer = c.consumerMetrics()
+}
+
+// consumerMetrics returns the resolved consumer collector,
+// deriving it from Metrics for configurations built without finalizeWorkerConfig.
+func (c *WorkerConfig) consumerMetrics() types.ReplayConsumerMetrics {
+	if c.consumer != nil {
+		return c.consumer
+	}
+	if cm, ok := c.Metrics.(types.ReplayConsumerMetrics); ok {
+		return cm
+	}
+
+	return metrics.NewNopMetrics()
 }
 
 // streamMetrics returns the resolved stream collector, deriving it from

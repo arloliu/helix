@@ -828,8 +828,21 @@ func differingConsumerSettings(expected, found jetstream.ConsumerConfig) []consu
 	return differing
 }
 
+// consumerCheck is what one check of a durable consumer found.
+// The zero value is the result for a consumer that was not read or does not exist.
+type consumerCheck struct {
+	// info is what the server returned for the consumer.
+	// It is nil when the consumer was not read or does not exist.
+	info *jetstream.ConsumerInfo
+	// compared says whether the consumer's settings were compared with those this replayer would write.
+	compared bool
+	// differing is the settings that differ, and is empty when none does or nothing was compared.
+	differing []consumerSetting
+}
+
 // checkConsumer reads the durable consumerName from the server
-// and returns the settings it holds there with another value than this replayer would write to it now.
+// and returns what the server holds for it,
+// with the settings it holds there with another value than this replayer would write to it now.
 // It sends one consumer-info request and writes nothing:
 // it creates no consumer, changes none, and leaves the cache as it is.
 //
@@ -842,11 +855,11 @@ func differingConsumerSettings(expected, found jetstream.ConsumerConfig) []consu
 // A closed replayer and one without a stream are not read.
 //
 // Returns:
-//   - []consumerSetting: The settings that differ, nil when none does or nothing was compared
+//   - consumerCheck: What the read returned and what the comparison found, the zero value when the consumer was not read
 //   - error: Why the read failed
-func (n *NATSReplayer) checkConsumer(ctx context.Context, consumerName, filterSubject string) ([]consumerSetting, error) {
+func (n *NATSReplayer) checkConsumer(ctx context.Context, consumerName, filterSubject string) (consumerCheck, error) {
 	if n.closed.Load() || n.stream == nil {
-		return nil, nil
+		return consumerCheck{}, nil
 	}
 
 	n.mu.RLock()
@@ -857,23 +870,26 @@ func (n *NATSReplayer) checkConsumer(ctx context.Context, consumerName, filterSu
 	// Not Info on the cached handle, which would write that handle's cached info without a lock.
 	read, err := n.stream.Consumer(ctx, consumerName)
 	if errors.Is(err, jetstream.ErrConsumerNotFound) {
-		return nil, nil
+		return consumerCheck{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return consumerCheck{}, err
 	}
+	check := consumerCheck{info: read.CachedInfo()}
 	// A configuration that cannot be built is never written, so no consumer can be compared with it.
 	if !written || buildErr != nil {
-		return nil, nil
+		return check, nil
 	}
 	n.mu.RLock()
 	current := n.consumers[consumerName]
 	n.mu.RUnlock()
 	if current != held {
-		return nil, nil
+		return check, nil
 	}
+	check.compared = true
+	check.differing = differingConsumerSettings(expected, check.info.Config)
 
-	return differingConsumerSettings(expected, read.CachedInfo().Config), nil
+	return check, nil
 }
 
 // cappedBatch returns how many messages a pull may ask for when its caller wants batchSize.

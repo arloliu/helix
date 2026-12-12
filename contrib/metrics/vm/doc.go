@@ -105,6 +105,24 @@
 //   - {prefix}_replay_evicted_total - Counter of messages the stream removed
 //     without this process's acknowledgement (the worker's eviction watch)
 //
+// Replay consumer (optional types.ReplayConsumerMetrics, NATS worker only):
+//   - {prefix}_replay_consumer_ack_pending{cluster,priority} - Gauge of messages
+//     a worker consumer has delivered that no process has acknowledged yet
+//   - {prefix}_replay_consumer_max_ack_pending{cluster,priority} - Gauge of the
+//     consumer's limit on that count as the server holds it;
+//     a value that is not positive means no limit
+//   - {prefix}_replay_consumer_undelivered{cluster,priority} - Gauge of messages
+//     waiting for the consumer that it has not delivered yet
+//   - {prefix}_replay_consumer_config_mismatch{cluster,priority} - Gauge of how
+//     many consumer settings differ on the server from the reporting
+//     process's configuration, 0 to 5;
+//     absent as well while that process has not written the consumer itself
+//
+// A series of these four is absent while the worker has no current value for it:
+// before its first read of the consumer, after a read that failed,
+// while the consumer does not exist, and once the worker has stopped.
+// priority is "high" or "low".
+//
 // Cluster health:
 //   - {prefix}_cluster_draining{cluster} - Gauge (1=draining, 0=healthy)
 //   - {prefix}_drain_mode_entered_total{cluster} - Counter of drain entries
@@ -199,9 +217,12 @@
 //
 // # Performance Notes
 //
-// This implementation pre-creates all metrics at initialization time
-// using the NewXXX pattern (instead of GetOrCreateXXX) for optimal
-// performance in hot paths, as recommended by the VictoriaMetrics documentation.
+// This implementation pre-creates its metrics at initialization time,
+// using the NewXXX pattern (instead of GetOrCreateXXX) for optimal performance in hot paths,
+// as recommended by the VictoriaMetrics documentation.
+// A few series are created on first use instead.
+// The replay consumer gauges are among them,
+// because none of them may be exported before a worker has read a value for it.
 //
 // The metrics are registered with a dedicated Set that is registered
 // globally, allowing standard Prometheus scraping.
