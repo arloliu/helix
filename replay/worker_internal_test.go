@@ -802,6 +802,7 @@ func TestNATSWorker_WarnsOnceWhenAckWaitIsShortForAWorker(t *testing.T) {
 		replayer := newReplayerWithFakeConsumers(nil)
 		replayer.config.AckWait = ackWait
 		replayer.config.MaxRequestBatch = limit
+		replayer.stream = &infoStream{} // never read: no worker is started
 
 		return replayer
 	}

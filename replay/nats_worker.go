@@ -1074,6 +1074,12 @@ func (b *natsBackend) clusterName(cluster types.ClusterID) string {
 //
 // For production configuration that should fail fast on invalid inputs,
 // use [NewNATSWorkerChecked].
+// This constructor replaces an invalid option value with its default,
+// and keeps an invalid input, such as a nil execute or a replayer not built by [NewNATSReplayer],
+// as the error [Worker.Start] returns.
+// A worker with such an error changes nothing on the replayer.
+// Without one, building the worker installs it as the replayer's observer of corrupt messages,
+// and under [RetryWhileRetained] changes how the replayer writes its consumers; see [WithRetryPolicy].
 //
 // A batch size above the replayer's [WithMaxRequestBatch] is not an error here:
 // the worker logs one warning when it is built and each fetch asks for the limit instead.
@@ -1091,9 +1097,15 @@ func NewNATSWorker(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOp
 		)
 	}
 
+	var notBuilt error
+	if replayer != nil && replayer.stream == nil {
+		notBuilt = errNATSReplayerNotInitialized
+	}
+
 	return newNATSWorkerWithConfig(config, replayer, execute,
 		joinValidationErrors(
 			validateWorkerInputs(replayer != nil, execute),
+			notBuilt,
 			validateNATSRetryBudget(config.RetryPolicy, replayer),
 		))
 }
@@ -1105,6 +1117,8 @@ func NewNATSWorker(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOp
 // It also rejects a batch size above the replayer's [WithMaxRequestBatch],
 // which the server would refuse on every fetch;
 // see [WithBatchSize].
+// A replayer not built by [NewNATSReplayer] is refused as an option error on the replayer.
+// When it returns an error it leaves the replayer as it was.
 //
 // Parameters:
 //   - replayer: The NATS replayer to consume from
@@ -1118,6 +1132,7 @@ func NewNATSWorkerChecked(replayer *NATSReplayer, execute ExecuteFunc, opts ...W
 	config := buildWorkerConfig(opts...)
 	validationErr := joinValidationErrors(
 		validateWorkerInputsForChecked(natsWorkerComponent, replayer != nil, execute),
+		validateNATSReplayerBuilt(replayer),
 		validateWorkerConfigForChecked(config, natsWorkerComponent),
 		validateNATSRetryBudget(config.RetryPolicy, replayer),
 		validateNATSBatchSize(config.BatchSize, replayer),
@@ -1167,11 +1182,14 @@ func newNATSWorkerWithConfig(
 				"recommended", recommendedWorkerAckWait.String(),
 			)
 		}
-		replayer.setCorruptObserver(backend.observeCorrupt)
-		if config.RetryPolicy == RetryWhileRetained {
-			replayer.enableRetainedDelivery(
-				redeliverySchedule(replayer.config.AckWait, config.MaxRetryDelay),
-			)
+		// A worker Start will refuse must not change the replayer another worker or caller may be using.
+		if startupErr == nil {
+			replayer.setCorruptObserver(backend.observeCorrupt)
+			if config.RetryPolicy == RetryWhileRetained {
+				replayer.enableRetainedDelivery(
+					redeliverySchedule(replayer.config.AckWait, config.MaxRetryDelay),
+				)
+			}
 		}
 	}
 

@@ -153,6 +153,11 @@ func DefaultNATSReplayerConfig() NATSReplayerConfig {
 //
 // Unlike MemoryReplayer, messages persisted to JetStream survive process crashes.
 // This is the recommended replayer for production use.
+//
+// Build it with [NewNATSReplayer].
+// A replayer built any other way, the zero value included,
+// returns an error from Enqueue, Dequeue, DequeueByPriority, Pending and PendingByCluster,
+// and [NewNATSWorker] and [NewNATSWorkerChecked] refuse it.
 type NATSReplayer struct {
 	js        jetstream.JetStream
 	stream    jetstream.Stream
@@ -169,14 +174,14 @@ type NATSReplayer struct {
 	infoMu sync.Mutex
 
 	// corrupt is the worker's observer of messages terminated at decode,
-	// installed when the worker is built; the last worker built wins.
+	// installed when a worker is built without a validation error; the last such worker wins.
 	corrupt atomic.Pointer[corruptObserver]
 	// settled counts the acknowledgements and Terms that were sent, the client call having returned nil;
 	// the server does not confirm them.
 	// The worker's eviction watch swaps it to zero once a poll.
 	settled atomic.Uint64
 
-	// redeliveryBackoff is set when a worker running RetryWhileRetained is built.
+	// redeliveryBackoff is set when a worker running RetryWhileRetained is built without a validation error.
 	// Every consumer the replayer writes from then on allows unlimited deliveries
 	// and uses this server-side redelivery schedule for unacknowledged messages.
 	// That includes a consumer it created earlier, which it writes again at the next fetch from it.
@@ -1775,7 +1780,8 @@ func (n *NATSReplayer) clusterDepth(ctx context.Context, cluster types.ClusterID
 // It also drops the cached consumer handles,
 // so a consumer the replayer created earlier is written again at the next fetch from it
 // and does not keep the delivery limit or the schedule it was created with.
-// A worker running RetryWhileRetained calls it when it is built, whether or not it is ever started.
+// A worker running RetryWhileRetained calls it when it is built without a validation error,
+// whether or not it is ever started.
 func (n *NATSReplayer) enableRetainedDelivery(backoff []time.Duration) {
 	n.mu.Lock()
 	n.redeliveryBackoff = backoff
