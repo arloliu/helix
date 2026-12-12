@@ -240,6 +240,7 @@ func TestSentinelErrors(t *testing.T) {
 		{"ErrBothClustersDraining", ErrBothClustersDraining, "both clusters are draining"},
 		{"ErrSessionClosed", ErrSessionClosed, "session is closed"},
 		{"ErrReplayQueueFull", ErrReplayQueueFull, "replay queue is full"},
+		{"ErrReplayBatchTooLarge", ErrReplayBatchTooLarge, "replay batch has too many statements"},
 		{"ErrNilSession", ErrNilSession, "session cannot be nil"},
 		{"ErrWriteAsync", ErrWriteAsync, "write sent asynchronously"},
 		{"ErrWriteDropped", ErrWriteDropped, "write dropped"},

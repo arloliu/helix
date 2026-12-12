@@ -83,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Helix publishes each failed leg once, so that takes an application that re-enqueues a payload,
   or the same write with a caller-set timestamp issued from processes of both versions.
 - **A batch of more than 65535 statements is refused at enqueue**, the drivers' own batch limit.
-  Both bundled replayers return an error,
+  Both bundled replayers return the new `types.ErrReplayBatchTooLarge`,
   and the write is reported as a dropped replay, or as a failed mirror write for a mirror publisher.
   Such a batch used to be stored and then fail at execution with `ErrTooManyStmts`.
   A NATS worker terminates a stored message that declares more statements as corrupt when it decodes it,

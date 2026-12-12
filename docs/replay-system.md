@@ -1197,7 +1197,8 @@ arguments use encodings it knows: varint, decimal, inet, and duration
 arguments are new in version 2, and an older worker cannot bind them, so
 it retries and finally drops such a message.
 Keep publishers on the previous release until every worker is upgraded.
-Both replayers refuse a batch of more than 65535 statements at enqueue, the drivers' own batch limit,
+Both replayers refuse a batch of more than 65535 statements, the drivers' own batch limit,
+at enqueue with `types.ErrReplayBatchTooLarge`,
 and a worker terminates a stored message that declares more as corrupt as soon as it decodes it.
 That decode limit protects only a worker that has it:
 workers share a consumer, so upgrade every worker before relying on it.

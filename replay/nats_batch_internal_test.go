@@ -745,6 +745,8 @@ func TestReplayers_RefuseBatchAboveTheLimit(t *testing.T) {
 		got := enqueueOnBoth(t, batchPayload(maxReplayBatchStatements+1, true))
 		require.Error(t, got.memErr)
 		require.Error(t, got.natsErr)
+		require.ErrorIs(t, got.memErr, types.ErrReplayBatchTooLarge)
+		require.ErrorIs(t, got.natsErr, types.ErrReplayBatchTooLarge)
 		require.Equal(t, got.memErr.Error(), got.natsErr.Error(), "both replayers give the same answer")
 		require.Contains(t, got.memErr.Error(), strconv.Itoa(maxReplayBatchStatements))
 		require.Zero(t, got.memLen)

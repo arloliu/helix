@@ -256,8 +256,8 @@ func validateBatchStatementCount(payload types.ReplayPayload) error {
 		return nil
 	}
 
-	return fmt.Errorf("helix: replay batch has %d statements, the maximum is %d",
-		len(payload.BatchStatements), maxReplayBatchStatements)
+	return fmt.Errorf("%w: %d, the maximum is %d",
+		types.ErrReplayBatchTooLarge, len(payload.BatchStatements), maxReplayBatchStatements)
 }
 
 // validateTargetCluster rejects a replay payload whose TargetCluster is
