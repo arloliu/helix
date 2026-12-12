@@ -8,7 +8,7 @@ generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
   - {resource: replay/nats_worker.go, digest: sha256:ca70296f8f17de9b, revision: 9416532}
   - {resource: replay/nats.go, digest: sha256:8c757e930dbb73e6, revision: 9416532}
-  - {resource: replay/worker.go, digest: sha256:74c3b2a6c40a18a1, revision: 9416532}
+  - {resource: replay/worker.go, digest: sha256:43a7656fc7e8067d, revision: 2075478}
   - {resource: replay/validation.go, digest: sha256:04bb4d5ed1d72820, revision: 9416532}
 ---
 

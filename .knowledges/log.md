@@ -86,3 +86,7 @@
 * **Update**: [Cluster gate](/replay/cluster-gate.md), [Replay argument encoding](/replay/argument-encoding.md),
   [Client lifecycle order](/root/client-lifecycle-order.md) and [Observation hub](/root/observation-hub.md) refresh digests only;
   the edits to the files they cite are the fetch wait, the bounded retry delay and doc comments, which those entries do not describe.
+* **Update**: [Cluster gate](/replay/cluster-gate.md), [NATS worker loop](/replay/nats-worker-loop.md)
+  and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the `replay/worker.go` digest only;
+  the edit is to `SetMetrics` and to how the optional metrics interfaces are resolved,
+  which those entries do not describe.
