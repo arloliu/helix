@@ -108,3 +108,14 @@
   and refreshes the `replay/nats.go` and `replay/validation.go` digests.
   [Replay argument encoding](/replay/argument-encoding.md) refreshes the same two digests only;
   the edit is the consumer configuration and the retained-delivery hook, which that entry does not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) adds the consumer check a NATS worker runs:
+  the four things `checkConsumer` does for one durable, why a cached handle is the condition for comparing,
+  why the read does not go through that handle, and that the check sends consumer-info requests and nothing else.
+  It also records what the check never sees, and what a denied consumer-info permission costs each check.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) gives the housekeeping pass its second step:
+  the consumer check, due on the pass at start and then when `consumerCheckInterval` has passed on the clock
+  since the check before it began, with the clock read after the depth read.
+  [Cluster gate](/replay/cluster-gate.md), [Replay argument encoding](/replay/argument-encoding.md)
+  and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the digests of
+  `replay/nats.go`, `replay/nats_worker.go` and `replay/worker.go` only;
+  the edit is the consumer check and Godoc on the options, which those entries do not describe.

@@ -105,11 +105,12 @@ type NATSReplayerConfig struct {
 	// Default: 30 seconds
 	AckWait time.Duration
 
-	// MaxDeliver is the maximum number of delivery attempts for a message
-	// under [RetryBounded]: after this many failed attempts NATS stops
-	// redelivering it and the worker's OnDrop callback runs. Under the
-	// default [RetryWhileRetained] it is unused; the consumer is created
-	// with unlimited deliveries and the stream's MaxAge bounds retries.
+	// MaxDeliver is the maximum number of delivery attempts for a message under [RetryBounded]:
+	// after this many failed attempts NATS stops redelivering it and the worker's OnDrop callback runs.
+	// A worker under the default [RetryWhileRetained] does not use it:
+	// once one is built on the replayer, the replayer writes its consumers with unlimited deliveries
+	// and the stream's MaxAge bounds retries.
+	// Until then it is the delivery limit of every consumer the replayer writes; see [WithMaxDeliver].
 	// Default: 5
 	MaxDeliver int
 
@@ -329,6 +330,10 @@ func WithPublishTimeout(d time.Duration) NATSReplayerOption {
 // memory growth on the NATS server. Once the limit is reached, message delivery
 // is suspended until acknowledgments are received.
 //
+// Every process that shares the stream must set the same value.
+// The replayer writes the limit to consumers that all of them share, and the limit in force is the one written last.
+// A NATS worker logs an Error line when a consumer it has written holds another value.
+//
 // Parameters:
 //   - n: Maximum pending acknowledgments (default: 1000)
 //
@@ -352,6 +357,7 @@ func WithMaxAckPending(n int) NATSReplayerOption {
 // The server enforces the limit stored on the shared consumers, which another process may have written,
 // while each replayer caps its requests at its own value:
 // a replayer whose value is higher than the stored one has its larger requests refused.
+// A NATS worker logs an Error line when a consumer it has written holds another value.
 //
 // Parameters:
 //   - n: Maximum batch size (default: 100)
@@ -387,6 +393,7 @@ func WithMaxRequestBatch(n int) NATSReplayerOption {
 // The server applies the AckWait stored on the shared consumers, which another process may have written,
 // while each worker spaces its marks for its own value:
 // a worker whose value is three times the stored one or more renews its marks too late to keep what it holds.
+// A NATS worker logs an Error line when a consumer it has written holds another value.
 //
 // Parameters:
 //   - d: Acknowledgment wait duration (default: 30 seconds)
@@ -404,13 +411,21 @@ func WithAckWait(d time.Duration) NATSReplayerOption {
 //
 // After this many failed delivery attempts (Nak's), NATS stops redelivering
 // the message and the OnDrop callback in WorkerConfig runs.
-// The option has no effect under the default [RetryWhileRetained]: a worker
-// running that policy overwrites the consumer's MaxDeliver with -1
-// (unlimited), so any value configured here is accepted and never reaches
-// the consumer.
+// A worker under the default [RetryWhileRetained] does not use the value:
+// once one is built on the replayer, the replayer writes its consumers with -1 (unlimited),
+// so any value configured here is accepted.
 // Under [RetryBounded] the value is the budget, so it must be positive:
 // [NewNATSWorkerChecked] reports a non-positive one and [NewNATSWorker]
 // returns it from Start.
+//
+// While no RetryWhileRetained worker has been built on the replayer,
+// the value is the delivery limit of every consumer the replayer writes,
+// for a caller of [NATSReplayer.Dequeue] or [NATSReplayer.DequeueByPriority] as for a RetryBounded worker.
+// Every process on the stream shares those consumers, and the limit in force is the one written last.
+// So every process that shares the stream must set the same value,
+// and a process that writes a limit must not share a stream with RetryWhileRetained workers:
+// the server stops delivering a message at that limit, whatever the worker that holds it intends.
+// A NATS worker logs an Error line when a consumer it has written holds another limit.
 //
 // Parameters:
 //   - n: Maximum delivery attempts (default: 5)
@@ -658,6 +673,15 @@ func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, bat
 // Use this method for priority-aware processing where you want to control
 // the order of high vs low priority message processing.
 //
+// The consumer is "helix-worker-{high,low}-<cluster>", the one a [Worker] on the stream fetches from,
+// and every process on the stream shares it.
+// The replayer writes the consumer whole when it creates it,
+// with [WithMaxDeliver] as its delivery limit while no [RetryWhileRetained] worker has been built on the replayer.
+// A process that calls DequeueByPriority and builds no such worker must therefore not share a stream with RetryWhileRetained workers:
+// the server stops delivering their messages at that limit.
+// A RetryWhileRetained worker built on the same replayer afterwards makes the replayer write the consumer again,
+// with unlimited deliveries, at the next fetch from it.
+//
 // Parameters:
 //   - ctx: Context for cancellation
 //   - cluster: Target cluster to get messages for (ClusterA or ClusterB)
@@ -685,14 +709,7 @@ func (n *NATSReplayer) dequeueWithWait(
 		return nil, types.ErrSessionClosed
 	}
 
-	// Build priority-specific subject
-	priorityStr := "low"
-	if priority == types.PriorityHigh {
-		priorityStr = "high"
-	}
-
-	consumerName := workerConsumerName(priorityStr, cluster)
-	filterSubject := n.config.SubjectPrefix + "." + priorityStr + "." + string(cluster)
+	consumerName, filterSubject := n.workerConsumer(cluster, priority)
 
 	consumer, err := n.getOrCreateConsumer(ctx, consumerName, filterSubject)
 	if err != nil {
@@ -772,6 +789,91 @@ func (n *NATSReplayer) consumerConfig(consumerName, filterSubject string) (jetst
 	}
 
 	return consumerConfig, nil
+}
+
+// consumerSetting is one setting of a durable consumer that the server holds with another value than this replayer would write.
+// The two values are rendered for a log line.
+type consumerSetting struct {
+	name     string
+	expected string
+	found    string
+}
+
+// differingConsumerSettings returns the settings a worker depends on that differ between two consumer configurations:
+// MaxDeliver, BackOff, MaxAckPending, MaxRequestBatch and AckWait, in that order.
+// The name, the filter subject and the acknowledgement and delivery policies are not compared:
+// this package writes the same ones to every consumer of a name.
+func differingConsumerSettings(expected, found jetstream.ConsumerConfig) []consumerSetting {
+	var differing []consumerSetting
+	differ := func(name string, expected, found any) {
+		differing = append(differing, consumerSetting{name: name, expected: fmt.Sprint(expected), found: fmt.Sprint(found)})
+	}
+	if expected.MaxDeliver != found.MaxDeliver {
+		differ("MaxDeliver", expected.MaxDeliver, found.MaxDeliver)
+	}
+	// Compared as sequences, so a schedule that is absent and one that is empty are the same.
+	if !slices.Equal(expected.BackOff, found.BackOff) {
+		differ("BackOff", expected.BackOff, found.BackOff)
+	}
+	if expected.MaxAckPending != found.MaxAckPending {
+		differ("MaxAckPending", expected.MaxAckPending, found.MaxAckPending)
+	}
+	if expected.MaxRequestBatch != found.MaxRequestBatch {
+		differ("MaxRequestBatch", expected.MaxRequestBatch, found.MaxRequestBatch)
+	}
+	if expected.AckWait != found.AckWait {
+		differ("AckWait", expected.AckWait, found.AckWait)
+	}
+
+	return differing
+}
+
+// checkConsumer reads the durable consumerName from the server
+// and returns the settings it holds there with another value than this replayer would write to it now.
+// It sends one consumer-info request and writes nothing:
+// it creates no consumer, changes none, and leaves the cache as it is.
+//
+// The read is made for every consumer, and the comparison only for one this replayer has written and still holds:
+// a cached handle is the record that a request carrying the current configuration succeeded.
+// So a consumer the replayer has not fetched from since it started, since the handle was dropped,
+// or since a RetryWhileRetained worker was built on it, is read and not compared,
+// and so is one whose handle was dropped or replaced while the read was in flight.
+// A consumer that does not exist is not an error.
+// A closed replayer and one without a stream are not read.
+//
+// Returns:
+//   - []consumerSetting: The settings that differ, nil when none does or nothing was compared
+//   - error: Why the read failed
+func (n *NATSReplayer) checkConsumer(ctx context.Context, consumerName, filterSubject string) ([]consumerSetting, error) {
+	if n.closed.Load() || n.stream == nil {
+		return nil, nil
+	}
+
+	n.mu.RLock()
+	held, written := n.consumers[consumerName]
+	expected, buildErr := n.consumerConfig(consumerName, filterSubject)
+	n.mu.RUnlock()
+
+	// Not Info on the cached handle, which would write that handle's cached info without a lock.
+	read, err := n.stream.Consumer(ctx, consumerName)
+	if errors.Is(err, jetstream.ErrConsumerNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// A configuration that cannot be built is never written, so no consumer can be compared with it.
+	if !written || buildErr != nil {
+		return nil, nil
+	}
+	n.mu.RLock()
+	current := n.consumers[consumerName]
+	n.mu.RUnlock()
+	if current != held {
+		return nil, nil
+	}
+
+	return differingConsumerSettings(expected, read.CachedInfo().Config), nil
 }
 
 // cappedBatch returns how many messages a pull may ask for when its caller wants batchSize.
@@ -1595,6 +1697,17 @@ func (n *NATSReplayer) enableRetainedDelivery(backoff []time.Duration) {
 	// After Close the cache is nil, and clearing it leaves it nil.
 	clear(n.consumers)
 	n.mu.Unlock()
+}
+
+// workerConsumer returns the name of the durable consumer a worker uses for one priority level of one cluster,
+// and the subject that consumer is filtered on.
+func (n *NATSReplayer) workerConsumer(cluster types.ClusterID, priority types.PriorityLevel) (name, filterSubject string) {
+	priorityStr := "low"
+	if priority == types.PriorityHigh {
+		priorityStr = "high"
+	}
+
+	return workerConsumerName(priorityStr, cluster), n.config.SubjectPrefix + "." + priorityStr + "." + string(cluster)
 }
 
 // workerConsumerName is the durable consumer a worker uses for one

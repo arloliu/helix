@@ -250,7 +250,7 @@ func (g *depthGauge) next(t *testing.T, what string) int {
 
 // backlogStream answers Info with the same per-subject backlog for cluster A, after failing the first failures calls.
 type backlogStream struct {
-	jetstream.Stream
+	consumerlessStream
 	msgs     uint64
 	failures int // read and written only inside Info, which the replayer serialises
 }

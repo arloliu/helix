@@ -211,6 +211,12 @@ func WithRetryDelay(d time.Duration) WorkerOption {
 }
 
 // WithMaxRetryDelay sets the maximum retry delay.
+//
+// On a NATS worker under [RetryWhileRetained] it also caps the redelivery schedule the replayer writes to its consumers.
+// Every process on the stream shares those consumers, and the schedule in force is the one written last,
+// so every such worker on a stream must set the same value.
+// Two workers built on one replayer do not each get a schedule: the replayer writes that of the worker built last.
+// A NATS worker logs an Error line when a consumer it has written holds another schedule.
 func WithMaxRetryDelay(d time.Duration) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.MaxRetryDelay = d

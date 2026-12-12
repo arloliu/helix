@@ -236,6 +236,18 @@ func TestNATSReplayer_CloseRacesEveryOtherEntryPoint(t *testing.T) {
 
 			return err
 		},
+		// The consumer check of a worker reads the cache and the redelivery schedule,
+		// and reads the consumer the dequeue above keeps writing.
+		// It reports nothing for a closed replayer, so this call reports the close once it can see it.
+		"consumer check": func() error {
+			name, filterSubject := r.workerConsumer(types.ClusterB, types.PriorityHigh)
+			_, err := r.checkConsumer(ctx, name, filterSubject)
+			if err == nil && r.closed.Load() {
+				return types.ErrSessionClosed
+			}
+
+			return err
+		},
 	}
 
 	started := make(chan string, len(calls))

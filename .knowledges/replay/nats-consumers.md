@@ -1,13 +1,13 @@
 ---
 type: Mechanic
 title: NATS consumers
-description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, which calls wait for a write, and what its lock and its closed flag each protect.
-tags: [replay, nats, consumer, durable, cache, consumer-config, max-deliver, backoff, retained-delivery, lock, closed-flag, close, enqueue]
+description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, which consumers a worker's check compares with that configuration and when, which calls wait for a write, and what its lock and its closed flag each protect.
+tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, max-deliver, backoff, retained-delivery, lock, closed-flag, close, enqueue]
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:a1f4ae0c2c369c94, revision: 2075478}
-  - {resource: replay/nats_worker.go, digest: sha256:ca70296f8f17de9b, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:bebe7c078cb64b02, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:6cc23b12eb6bc276, revision: 2075478}
 ---
 
 # What it does
@@ -20,6 +20,10 @@ It does not say what makes the replayer write a consumer it has already created,
 that the creation holds the replayer's lock across its round-trip to the server,
 which calls queue behind that lock,
 or what keeps a closed replayer from getting a consumer cache back.
+`docs/replay-system.md` ("One Configuration per Stream") says a NATS worker reads its consumers every 30 seconds
+and logs each setting that differs from its own.
+It does not say what makes a consumer one the worker compares, why the read does not go through the cached handle,
+or what the 30 seconds are counted from.
 
 # How it works
 
@@ -62,6 +66,41 @@ the next fetch from it misses the cache and writes it again.
 The hook itself sends nothing, so until that fetch the durable keeps what it last received.
 Nothing sets `redeliveryBackoff` back to nil.
 
+**The consumer check.**
+`checkConsumers` is the second step of a NATS worker's housekeeping pass
+(see [NATS worker loop](/replay/nats-worker-loop.md) for the pass).
+For each of the cluster's two durables, high priority first, it calls `checkConsumer` under a five-second deadline of its own
+and logs what comes back: a failed read at Debug, and one Error line for each setting that differs,
+with the consumer, the setting, the value expected and the value found.
+`checkConsumer` does four things for one durable:
+
+1. Under the read lock of `mu`, it takes the cached handle, if there is one, and builds what `consumerConfig` would send now.
+2. With no lock held, it reads the durable through `stream.Consumer`,
+   which sends one consumer-info request and returns a new handle that carries the answer.
+   It does not call `Info` on the cached handle: that stores the answer in the handle, without a lock, while a fetch may be using it.
+3. It stops without comparing when no handle was cached, when the configuration could not be built,
+   or when the cache, read under the lock again, no longer holds that same handle.
+4. Otherwise `differingConsumerSettings` compares `MaxDeliver`, `BackOff`, `MaxAckPending`, `MaxRequestBatch` and `AckWait`.
+   `BackOff` is compared as a sequence, so an absent schedule equals an empty one.
+
+Why a cached handle is the condition:
+the replayer's configuration does not change after construction, and `enableRetainedDelivery`,
+the only thing that changes what `consumerConfig` returns, empties the cache in the same critical section.
+So a handle in the cache means a write that carried what `consumerConfig` returns now has succeeded,
+and a durable without one may still hold what another process, or this one before the hook, wrote.
+The read is made either way, compared or not.
+A durable that does not exist is not an error: nothing is logged and nothing is created.
+A closed replayer and one without a stream are not read.
+The check sends no other request and never touches the cache, so a difference is logged again by every check
+until some process writes the durable.
+
+When it runs:
+`housekeep` keeps the time the next check is due in a local, zero at first, so the pass at start runs one.
+`housekeepingPass` reads the clock after the depth read, `time.Now` or the `now` test seam,
+and runs the check when that time has passed.
+The next one is due `consumerCheckInterval` after the clock value read before the check, not after its end.
+The interval is not counted in ticks, because a pass slower than a tick drops the ticks in between.
+
 **The lock and the flag.**
 `mu` guards the cache and `redeliveryBackoff`, the schedule `enableRetainedDelivery` installs.
 The closed flag is an atomic value outside it.
@@ -94,6 +133,8 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - Every `CreateOrUpdateConsumer` request carries what `consumerConfig` returned under the same hold of the write lock.
 - `enableRetainedDelivery` empties the cache map and never replaces it, so the cache of a closed replayer stays nil.
 - `redeliveryBackoff` is only ever replaced by another schedule.
+- The consumer check sends consumer-info requests and nothing else, and never writes the cache.
+- A durable is compared only when the cache held the same handle for it before and after the read.
 
 # Failure modes
 
@@ -113,6 +154,17 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - On a schedule of more than one step the server brings a delayed NAK back later than the NAK asked.
   With `AckWait` 1s and the schedule `[1s 2s]`,
   a message NAKed with a 100 ms delay on its second delivery comes back no sooner than a second later.
+- A durable this replayer has not fetched from since it last dropped the handle is never compared.
+  That is every durable at the check a worker runs when it starts, both of a cluster while its gate stays closed,
+  and the low-priority one while strict priority keeps it unfetched.
+- A configuration another process writes and replaces between two checks is never seen.
+- A process without permission to request consumer info gets no answer:
+  each read runs to its five-second deadline, the check takes ten seconds per cluster,
+  and that cluster's depth read waits behind it on the same goroutine.
+  Nothing backs the check off.
+- `Stop` cancels a consumer read in flight.
+  The check does not look at the stop between its two durables, so the second is then read with a cancelled context,
+  fails at once and is logged at Debug.
 
 # Where to look
 
@@ -120,6 +172,9 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - configuration written: `replay/nats.go` → `(*NATSReplayer).consumerConfig`
 - schedule and cache drop: `replay/nats.go` → `(*NATSReplayer).enableRetainedDelivery`;
   `replay/nats_worker.go` → `newNATSWorkerWithConfig`, `redeliverySchedule`
+- consumer check: `replay/nats.go` → `(*NATSReplayer).checkConsumer`, `differingConsumerSettings`,
+  `(*NATSReplayer).workerConsumer`;
+  `replay/nats_worker.go` → `(*natsBackend).checkConsumers`, `(*natsBackend).housekeepingPass`, `consumerCheckInterval`
 - callers: `replay/nats.go` → `(*NATSReplayer).Dequeue`, `(*NATSReplayer).dequeueWithWait`
 - drop of one handle: `replay/nats.go` → `(*NATSReplayer).invalidateConsumer`, `(*NATSReplayer).fetchReplayMessages`,
   `isConsumerGoneErr`

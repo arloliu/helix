@@ -322,7 +322,7 @@ func TestNATSBackend_StopCancelsInFlightExecute(t *testing.T) {
 
 // deafStream parks Info until released and ignores its context, like a call that cannot be cancelled.
 type deafStream struct {
-	jetstream.Stream
+	consumerlessStream
 	entered chan struct{}
 	release chan struct{}
 }

@@ -66,6 +66,8 @@ const (
 	// The NATS worker asks the server for the same delays, and each retry then waits for a fetch to deliver it,
 	// which takes the total to between 2 and 3 seconds for a message alone in its queue.
 	// Either way a payload only survives an outage of a few seconds.
+	//
+	// On NATS every worker on a stream must run the same policy; see [WithRetryPolicy].
 	RetryBounded ReplayRetryPolicy = iota
 
 	// RetryWhileRetained is the default: a payload is retried for as long as
@@ -79,8 +81,10 @@ const (
 	// lifetime, so queue capacity bounds queued, executing, and waiting
 	// payloads together and new admissions fail with
 	// [types.ErrReplayQueueFull] when the backlog is full.
-	// The NATS worker creates its consumers with unlimited deliveries and
-	// asks the server to redeliver a failed message after the backoff delay.
+	// Building a NATS worker under this policy makes its replayer write its consumers with unlimited deliveries,
+	// each at the next fetch from it,
+	// and the worker asks the server to redeliver a failed message after the backoff delay.
+	// Every worker on a stream must run the same policy; see [WithRetryPolicy].
 	RetryWhileRetained
 )
 
@@ -126,6 +130,12 @@ func DefaultReplayClassifier(err error) ReplayDisposition {
 // that fit within the retention window.
 // Choose [RetryBounded] to give up after [WorkerConfig.MaxAttempts]
 // attempts as workers did before the retained policy became the default.
+//
+// On NATS the policy decides the delivery limit of consumers that every process on the stream shares,
+// and the limit in force is the one written last.
+// Run one policy on a stream, and stop every worker on it before changing the policy:
+// under a limit a RetryBounded process wrote, the server stops delivering a message a RetryWhileRetained worker still means to retry.
+// A NATS worker logs an Error line when a consumer it has written holds another limit than its own.
 //
 // Parameters:
 //   - p: The policy to apply
