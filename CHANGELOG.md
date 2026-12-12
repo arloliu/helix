@@ -145,6 +145,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where it read `corrupt replay message terminated`.
   The level (`Error`) and the attributes are unchanged.
   The line is written whether or not the `Term` could be sent, so it no longer says the message was terminated.
+- **A NATS worker logs a consumer it observes at its pending limit with messages waiting.**
+  On the consumer read it makes at start and every 30 seconds,
+  it logs one `Warn` on the first read that finds the consumer's limit positive,
+  its pending count at or over the limit, and messages it has not delivered yet,
+  and one `Info` on the first later read that no longer finds that.
+  The lines carry the cluster, the priority and the three counts,
+  and the `Warn` also names the settings the documentation describes for this state.
+  A healthy, busy fleet whose messages in flight fill the limit while more wait logs the `Warn` too.
+  A failed read logs neither line and leaves what was logged standing.
+  The same three counts are exported as `{prefix}_replay_consumer_ack_pending`, `{prefix}_replay_consumer_max_ack_pending`
+  and `{prefix}_replay_consumer_undelivered`.
+  See [Failing messages and the consumer's pending limit](docs/replay-system.md#failing-messages-and-the-consumers-pending-limit).
 
 ### Fixed
 

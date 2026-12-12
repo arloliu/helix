@@ -229,7 +229,7 @@ func TestNATSReplayer_ADelayedNakOnAMultiStepScheduleIsStretched(t *testing.T) {
 
 // checkLine is one line the consumer check logged.
 type checkLine struct {
-	level string // "error" or "debug"
+	level string // "error", "warn", "info" or "debug"
 	msg   string
 	attrs map[string]any
 }
@@ -260,8 +260,16 @@ func (l *checkLogger) Error(msg string, kv ...any) { l.keep("error", msg, kv) }
 
 func (l *checkLogger) Debug(msg string, kv ...any) { l.keep("debug", msg, kv) }
 
+// Warn keeps the line of a consumer observed at its pending limit.
+func (l *checkLogger) Warn(msg string, kv ...any) { l.keep("warn", msg, kv) }
+
+// Info keeps the line of a consumer no longer observed at its pending limit.
+func (l *checkLogger) Info(msg string, kv ...any) { l.keep("info", msg, kv) }
+
 func (l *checkLogger) keep(level, msg string, kv []any) {
-	if msg != consumerSettingDiffersLog && msg != consumerReadFailedLog {
+	switch msg {
+	case consumerSettingDiffersLog, consumerReadFailedLog, consumerAtPendingLimitLog, consumerOffPendingLimitLog:
+	default:
 		return
 	}
 	attrs := make(map[string]any, len(kv)/2)
@@ -523,7 +531,7 @@ func TestNATSBackend_ConsumerCheckLogsNothingInAUniformFleet(t *testing.T) {
 
 			for i, p := range fleet {
 				writes := p.stream.writes.Load()
-				p.b.checkConsumers(t.Context(), types.ClusterA)
+				p.b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 				p.stream.awaitCheck(t, fmt.Sprintf("the check of process %d", i))
 				require.Empty(t, p.logger.logged(), "process %d", i)
@@ -600,7 +608,7 @@ func TestNATSBackend_ConsumerCheckNamesEachSettingThatDiffersAndWritesNothing(t 
 			writes := stream.writes.Load()
 
 			for i, check := range []string{"the first check", "the check after it"} {
-				b.checkConsumers(t.Context(), types.ClusterA)
+				b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 				stream.awaitCheck(t, check)
 				require.Equal(t, tt.want, logger.logged(), check)
@@ -660,7 +668,7 @@ func TestNATSBackend_ConsumerCheckCountsAnEmptyScheduleAsNoMismatch(t *testing.T
 		return emptyScheduleConsumer{Consumer: consumer, info: &info}, nil
 	})
 
-	b.checkConsumers(t.Context(), types.ClusterA)
+	b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 	require.Empty(t, logger.logged())
 	require.Equal(t, []gaugeCall{setTo(0)}, rec.history(types.PriorityHigh, mismatchGauge))
@@ -688,7 +696,7 @@ func TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare(t *testing.T) {
 			return nil, errors.New("consumer info unavailable")
 		})
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		stream.awaitCheck(t, "the check")
 		require.Equal(t, []checkLine{{level: "debug", msg: consumerReadFailedLog, attrs: map[string]any{
@@ -700,7 +708,7 @@ func TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare(t *testing.T) {
 		r, stream := checkedReplayer(t, js, "ABSENT")
 		b, logger := checkedBackend(t, r)
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		stream.awaitCheck(t, "the check")
 		require.Empty(t, logger.logged())
@@ -718,7 +726,7 @@ func TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare(t *testing.T) {
 		r, stream := checkedReplayer(t, js, "UNWRITTEN")
 		b, logger := checkedBackend(t, r)
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		stream.awaitCheck(t, "the check")
 		require.Empty(t, logger.logged())
@@ -736,7 +744,7 @@ func TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare(t *testing.T) {
 			return read()
 		})
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		stream.awaitCheck(t, "the check")
 		require.Empty(t, logger.logged())
@@ -750,7 +758,7 @@ func TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare(t *testing.T) {
 		// No option leaves a started RetryBounded worker without a delivery limit, so the test removes it.
 		r.config.MaxDeliver = 0
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		stream.awaitCheck(t, "the check")
 		require.Empty(t, logger.logged())
@@ -762,7 +770,7 @@ func TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare(t *testing.T) {
 		establish(t, r)
 		require.NoError(t, r.Close())
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Empty(t, stream.reads)
 		require.Empty(t, logger.logged())
@@ -774,7 +782,7 @@ func TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare(t *testing.T) {
 		cfg.Logger = logger
 		b := &natsBackend{replayer: newReplayerWithFakeConsumers(nil), config: &cfg}
 
-		require.NotPanics(t, func() { b.checkConsumers(t.Context(), types.ClusterA) })
+		require.NotPanics(t, func() { b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{}) })
 		require.Empty(t, logger.logged())
 	})
 }
@@ -804,7 +812,7 @@ func TestNATSBackend_ConsumerCheckWaitsForTheFetchThatWritesTheConsumer(t *testi
 
 	// The first fetch writes the consumer, and from then on it is compared.
 	establish(t, r)
-	b.checkConsumers(t.Context(), types.ClusterA)
+	b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 	stream.awaitCheck(t, "the check after the fetch")
 	require.Empty(t, logger.logged())
@@ -1149,14 +1157,14 @@ func TestNATSBackend_ConsumerCheckReportsWhatTheServerReturned(t *testing.T) {
 	b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
 	holdOneDelivery(t, r)
 
-	b.checkConsumers(t.Context(), types.ClusterA)
+	b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 	require.Equal(t, reported(1, 1000, 2, 0), rec.last(types.PriorityHigh))
 	require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
 
 	// The limit another process wrote is the one in force, and the one reported.
 	rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxAckPending = 7 })
-	b.checkConsumers(t.Context(), types.ClusterA)
+	b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 	require.Equal(t, reported(1, 7, 2, 1), rec.last(types.PriorityHigh))
 	require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
@@ -1164,7 +1172,7 @@ func TestNATSBackend_ConsumerCheckReportsWhatTheServerReturned(t *testing.T) {
 	// The limit is written back first, so the count below is of the two settings a manual consumer writes.
 	rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxAckPending = 1000 })
 	rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxDeliver, cfg.BackOff = 5, nil })
-	b.checkConsumers(t.Context(), types.ClusterA)
+	b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 	require.Equal(t, reported(1, 1000, 2, 2), rec.last(types.PriorityHigh))
 	require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
@@ -1187,7 +1195,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 		b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
 		holdOneDelivery(t, r)
 		rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxAckPending = 7 })
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 		require.Equal(t, reported(1, 7, 2, 1), rec.last(types.PriorityHigh))
 
 		return r, observed, b, rec
@@ -1199,7 +1207,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 			return nil, errors.New("consumer info unavailable")
 		})
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, withdrawn, rec.last(types.PriorityHigh))
 	})
@@ -1208,7 +1216,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 		_, _, b, rec := seeded(t, "GAUGE-DELETED")
 		require.NoError(t, js.DeleteConsumer(t.Context(), "GAUGE-DELETED", high))
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, withdrawn, rec.last(types.PriorityHigh))
 		_, err := js.Consumer(t.Context(), "GAUGE-DELETED", high)
@@ -1219,7 +1227,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 		r, _, b, rec := seeded(t, "GAUGE-REBUILT")
 		NewNATSWorker(r, succeed)
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, reportedUncompared(1, 7, 2), rec.last(types.PriorityHigh))
 	})
@@ -1228,7 +1236,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 		r, _, b, rec := seeded(t, "GAUGE-INVALIDATED")
 		r.invalidateConsumer(high)
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, reportedUncompared(1, 7, 2), rec.last(types.PriorityHigh))
 	})
@@ -1241,7 +1249,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 			return read()
 		})
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, reportedUncompared(1, 7, 2), rec.last(types.PriorityHigh))
 	})
@@ -1251,7 +1259,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 		observed.awaitCheck(t, "the check that reported the consumer")
 		require.NoError(t, r.Close())
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, withdrawn, rec.last(types.PriorityHigh))
 		require.Empty(t, observed.reads, "a closed replayer is not read")
@@ -1266,7 +1274,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 		rec := newGaugeRecorder()
 		b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, []gaugeCall{setTo(1)}, rec.history(types.PriorityHigh, ackPendingGauge))
 		require.Equal(t, []gaugeCall{setTo(7)}, rec.history(types.PriorityHigh, maxAckPendingGauge))
@@ -1281,7 +1289,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 		cfg.Metrics = rec
 		b := &natsBackend{replayer: newReplayerWithFakeConsumers(nil), config: &cfg}
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		for _, priority := range bothPriorities {
 			for gauge := range withdrawn {
@@ -1303,7 +1311,7 @@ func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.
 					return nil, context.DeadlineExceeded
 				})
 			}
-			b.checkConsumers(t.Context(), types.ClusterA)
+			b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 			for _, priority := range bothPriorities {
 				for gauge := range withdrawn {
@@ -1414,7 +1422,7 @@ func TestNATSBackend_TwoWorkersOnOneCollectorShareTheConsumerSeries(t *testing.T
 		staying, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
 		holdOneDelivery(t, r)
 
-		staying.checkConsumers(t.Context(), types.ClusterA)
+		staying.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 		observed.awaitCheck(t, "the check of the worker that stays")
 		require.Equal(t, reported(1, 1000, 2, 0), rec.last(types.PriorityHigh))
 
@@ -1425,7 +1433,7 @@ func TestNATSBackend_TwoWorkersOnOneCollectorShareTheConsumerSeries(t *testing.T
 		require.Equal(t, withdrawn, rec.last(types.PriorityHigh), "the stop of one worker withdraws the series of both")
 		require.Equal(t, withdrawn, rec.last(types.PriorityLow))
 
-		staying.checkConsumers(t.Context(), types.ClusterA)
+		staying.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, reported(1, 1000, 2, 0), rec.last(types.PriorityHigh), "the other worker's next check publishes them again")
 		require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
@@ -1442,10 +1450,10 @@ func TestNATSBackend_TwoWorkersOnOneCollectorShareTheConsumerSeries(t *testing.T
 		establish(t, theirs) // written last, so its limit is the one in force
 
 		for range 2 {
-			oursBackend.checkConsumers(t.Context(), types.ClusterA)
+			oursBackend.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 			require.Equal(t, reported(1, 7, 2, 1), rec.last(types.PriorityHigh))
 
-			theirsBackend.checkConsumers(t.Context(), types.ClusterA)
+			theirsBackend.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 			require.Equal(t, reported(1, 7, 2, 0), rec.last(types.PriorityHigh))
 		}
 	})
@@ -1470,7 +1478,7 @@ func TestNATSBackend_ConsumerCheckReportsToTheCollectorTheWorkerHolds(t *testing
 		establish(t, r)
 		rewrite(t, js, "BASE-COLLECTOR", another)
 
-		require.NotPanics(t, func() { b.checkConsumers(t.Context(), types.ClusterA) })
+		require.NotPanics(t, func() { b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{}) })
 
 		require.Equal(t, want, logger.logged())
 	})
@@ -1485,7 +1493,7 @@ func TestNATSBackend_ConsumerCheckReportsToTheCollectorTheWorkerHolds(t *testing
 		establish(t, r)
 		rewrite(t, js, "INJECTED-COLLECTOR", another)
 
-		b.checkConsumers(t.Context(), types.ClusterA)
+		b.checkConsumers(t.Context(), types.ClusterA, map[string]bool{})
 
 		require.Equal(t, want, logger.logged())
 		require.Equal(t, reported(0, 1000, 0, 1), rec.last(types.PriorityHigh))

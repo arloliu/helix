@@ -150,3 +150,12 @@
   refresh the digests of `replay/nats.go`, `replay/nats_worker.go` and `replay/worker.go` only,
   and [Series created on first use](/contrib/metrics/vm/first-use-series.md) that of `contrib/metrics/vm/vm.go`;
   the edits are doc comments on what a sent `Ack` or `Term` and a reported drop mean, and the text of the corrupt-message log line, which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) adds the at-limit log:
+  the consumer check hands every durable it read, compared or not, to `reportPendingLimit` with the three values the gauges were set from,
+  and nothing for a durable it did not read;
+  the per-durable boolean lives in a map `housekeep` keeps beside `checkDue`, so each cluster goroutine owns its own,
+  and a failed read, a missing durable or a skipped check leaves it as it was.
+  [NATS worker loop](/replay/nats-worker-loop.md) adds that the check logs a consumer coming to or leaving its pending limit,
+  and where that state is kept.
+  [NATS poison budget](/replay/nats-poison-budget.md) and [Cluster gate](/replay/cluster-gate.md)
+  refresh the digest of `replay/nats_worker.go` only; the edit is the at-limit log, which those entries do not describe.

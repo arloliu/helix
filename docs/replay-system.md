@@ -748,6 +748,68 @@ None of these settings guarantees progress for new messages.
 | `WithReplayClassifier(fn)` | A caller who knows an error is permanent returns `DispositionDeadLetter` for it. Once one worker has seen `WithMaxAttempts` such verdicts for a message, that worker asks the server to stop delivering it. | The count is kept per worker, is not shared between two workers in one process, and is lost when the worker is replaced, so with several processes or restarts a message can be attempted more than `WithMaxAttempts` times. The request to stop delivery is not confirmed: the message is removed only if the request reaches the server. |
 | `WithRetryPolicy(RetryBounded)` | The worker asks the server to stop delivering a message on the delivery that reaches `WithMaxDeliver`, and the server stops at that count on its own as well. A failing message then holds its place in the pending count only until that delivery, not for as long as the stream retains it. | It gives up retrying for as long as the message is retained, for every failure, an unreachable cluster included. A failing message still holds its place through each of its deliveries and the delays between them, so enough failing messages still fill the limit for that long. It changes the consumer every process shares, so every worker on the stream must be stopped to change it (see [One Configuration per Stream](#11-one-configuration-per-stream)). A delivery that never reaches execution still counts, so a message can be given up without an `OnDrop` call, and a message the server has stopped delivering stays in the stream until the stream's limits remove it. |
 
+A NATS worker logs a consumer it observes in this state.
+It observes a consumer through the read its consumer check makes when the worker starts and then every 30 seconds,
+which needs permission to request consumer info (see [One Configuration per Stream](#11-one-configuration-per-stream)).
+On the first successful read that finds the consumer's limit positive, its pending count at or over the limit,
+and messages it has not delivered yet, the worker logs one line at `Warn`:
+
+```text
+replay consumer is at its pending limit with messages waiting
+    cluster=A priority=high pending=1000 limit=1000 undelivered=250 settings="WithMaxAckPending, WithMaxRetryDelay, WithReplayClassifier, WithRetryPolicy"
+```
+
+`limit` is the value the server holds, which another process may have written,
+and `settings` names the settings in the table above.
+On the first successful read after that which no longer finds the consumer so, it logs one line at `Info`,
+with the same attributes except `settings`:
+
+```text
+replay consumer is no longer observed at its pending limit with messages waiting
+    cluster=A priority=high pending=990 limit=1000 undelivered=250
+```
+
+A successful read that finds what the previous successful read found logs nothing,
+so a consumer gets at most one of these lines per read,
+and a pending count that moves around the limit can log a `Warn` and an `Info` on consecutive reads.
+What the lines do and do not say:
+
+- The `Warn` says the consumer is at its limit with messages waiting, not that it is stalled.
+  A healthy, busy fleet whose messages in flight fill the limit while more wait logs it too;
+  how often that happens has not been measured.
+- The `Info` says the state is no longer observed.
+  The pending count may have fallen, but it may also be that no message is waiting any more or that the limit changed;
+  it does not say that messages made progress.
+- Every worker logs what its own reads find.
+  Every process on the stream reads the same consumers, so each of them logs its own lines.
+- A state that begins and ends between two reads is never seen,
+  and neither is a backlog that stays just under the limit while redeliveries that are due crowd out new messages.
+- A worker remembers what it logged by the consumer's name for as long as the worker lasts.
+  A new worker logs a consumer that is still at its limit again,
+  and a consumer that is deleted and created again while its `Warn` stands gets no new `Warn` until an `Info` has been logged for it.
+
+The values of the same reads are exported as three gauges:
+`{prefix}_replay_consumer_ack_pending`, `{prefix}_replay_consumer_max_ack_pending` and `{prefix}_replay_consumer_undelivered`.
+[Monitor Replay Queue Depth](#5-monitor-replay-queue-depth) writes the same condition from them and says how to aggregate it across processes.
+The log and the gauges follow different rules when a read does not succeed:
+
+| What a check finds | The `Warn` and `Info` lines | The three gauges |
+|---|---|---|
+| The read succeeded | A line only when it finds otherwise than the previous successful read, as above | Set to the values read |
+| The read failed, a denied permission included | Nothing; what was logged stands | Withdrawn |
+| The consumer does not exist | Nothing; what was logged stands | Withdrawn |
+| The replayer is closed, so nothing is read | Nothing; what was logged stands | Withdrawn |
+| The worker stops | What was logged is forgotten with the worker | Withdrawn |
+| A consumer this process has not written | Logged from the read like any other | Set to the values read |
+
+What was logged stands so that a failure that passes does not log a second `Warn` for a state already reported.
+The gauges are withdrawn so that a state nobody read is not exported as a number.
+So after a failed read no at-limit `Warn` or `Info` is logged,
+the read failure is logged at `Debug`, and the three series are withdrawn;
+neither the missing line nor the absent series means the state has ended.
+The three gauges of one read are set by separate calls, so a scrape can pair values of two reads:
+they approximate what the log reports and are not promised to agree with it.
+
 #### Example: dead-letter CQL syntax errors
 
 A malformed statement never becomes valid by being retried,
@@ -1218,6 +1280,8 @@ the limit is positive, the pending count is at or over the limit, and the undeli
 Evaluate that within one process first, then aggregate the result across processes with `max by (cluster, priority)`.
 The three series are updated by separate calls and only at each read,
 so a scrape can pair values of two reads: treat the result as an approximation.
+A NATS worker also logs this condition from the same reads,
+see [Failing messages and the consumer's pending limit](#failing-messages-and-the-consumers-pending-limit).
 
 An undelivered count above the largest value the gauge can carry is reported as that largest value.
 The number of waiting pull requests is not exported.
