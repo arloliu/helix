@@ -40,6 +40,12 @@ const natsFetchSilence = time.Second
 // A reply that is only late looks the same, and a stall that sets in after a delivery is not reported.
 var errSuspectedFetchStall = errors.New("helix: suspected stall: a replay fetch ended without any reply from the server")
 
+// errNATSReplayerNotInitialized is what a replayer not built by NewNATSReplayer returns from every call that needs the server.
+var errNATSReplayerNotInitialized = errors.New("helix: NATS replayer not initialized, use NewNATSReplayer")
+
+// errDequeueBatchBelowOne refuses a dequeue batch the client would panic on or answer only after creating the consumer.
+var errDequeueBatchBelowOne = errors.New("helix: dequeue batch size must be at least 1")
+
 // NATSReplayerConfig configures the NATS JetStream replayer.
 type NATSReplayerConfig struct {
 	// StreamName is the JetStream stream name for storing replay messages.
@@ -587,10 +593,14 @@ func newNATSReplayMessage(payload types.ReplayPayload) (natsReplayMessage, error
 //   - payload: The write operation to replay
 //
 // Returns:
-//   - error: nil on success, error on publish failure
+//   - error: nil on success; [types.ErrSessionClosed] after Close;
+//     an error for a replayer not built by [NewNATSReplayer], for an invalid payload, or on publish failure
 func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload) error {
 	if n.closed.Load() {
 		return types.ErrSessionClosed
+	}
+	if n.stream == nil {
+		return errNATSReplayerNotInitialized
 	}
 
 	if err := validateTargetCluster(payload.TargetCluster); err != nil {
@@ -653,15 +663,18 @@ func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload)
 // Parameters:
 //   - ctx: Context for cancellation
 //   - cluster: Target cluster to get messages for (ClusterA or ClusterB)
-//   - batchSize: Maximum number of messages to fetch;
+//   - batchSize: Maximum number of messages to fetch, at least 1;
 //     a value above the replayer's MaxRequestBatch fetches at most that many
 //
 // Returns:
 //   - []ReplayMessage: Batch of messages to process
-//   - error: Error if fetch fails
+//   - error: [types.ErrSessionClosed] after Close;
+//     an error for a replayer not built by [NewNATSReplayer] or a batchSize below 1,
+//     returned before any consumer is created;
+//     or an error if the fetch fails
 func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, batchSize int) ([]ReplayMessage, error) {
-	if n.closed.Load() {
-		return nil, types.ErrSessionClosed
+	if err := n.checkDequeue(batchSize); err != nil {
+		return nil, err
 	}
 
 	consumerName := "helix-worker-" + string(cluster)
@@ -697,14 +710,38 @@ func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, bat
 //   - ctx: Context for cancellation
 //   - cluster: Target cluster to get messages for (ClusterA or ClusterB)
 //   - priority: Priority level to fetch (PriorityHigh or PriorityLow)
-//   - batchSize: Maximum number of messages to fetch;
+//   - batchSize: Maximum number of messages to fetch, at least 1;
 //     a value above the replayer's MaxRequestBatch fetches at most that many
 //
 // Returns:
 //   - []ReplayMessage: Batch of messages to process
-//   - error: Error if fetch fails
+//   - error: [types.ErrSessionClosed] after Close;
+//     an error for a replayer not built by [NewNATSReplayer] or a batchSize below 1,
+//     returned before any consumer is created;
+//     or an error if the fetch fails
 func (n *NATSReplayer) DequeueByPriority(ctx context.Context, cluster types.ClusterID, priority types.PriorityLevel, batchSize int) ([]ReplayMessage, error) {
+	if err := n.checkDequeue(batchSize); err != nil {
+		return nil, err
+	}
+
 	return n.dequeueWithWait(ctx, cluster, priority, batchSize, 0)
+}
+
+// checkDequeue is the check the exported dequeue methods make before they create a consumer:
+// closed first, then a replayer NewNATSReplayer did not build, then the batch size.
+// The worker's fetch does not make it; its constructors refuse such a replayer and batch size instead.
+func (n *NATSReplayer) checkDequeue(batchSize int) error {
+	if n.closed.Load() {
+		return types.ErrSessionClosed
+	}
+	if n.stream == nil {
+		return errNATSReplayerNotInitialized
+	}
+	if batchSize < 1 {
+		return errDequeueBatchBelowOne
+	}
+
+	return nil
 }
 
 // dequeueWithWait is DequeueByPriority with the form of the fetch chosen by wait; see fetchReplayMessages.
@@ -1578,7 +1615,7 @@ func (n *NATSReplayer) Pending(ctx context.Context) (int, error) {
 // writes its cached info without locking.
 func (n *NATSReplayer) streamInfo(ctx context.Context, opts ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
 	if n.stream == nil {
-		return nil, errors.New("helix: NATS replayer not initialized, use NewNATSReplayer")
+		return nil, errNATSReplayerNotInitialized
 	}
 	n.infoMu.Lock()
 	defer n.infoMu.Unlock()
