@@ -146,8 +146,14 @@ One that ignores its context holds `Stop()` until it returns, however long that 
 A NATS worker's `Stop()` also waits for a fetch in flight to end, because nothing can cancel one:
 up to about 250ms while the server answers, about 1.25s when it does not, and longer when the server's replies arrive late.
 Once the worker has seen the stop it starts no further fetch.
+`Stop()` also waits for a consumer creation in flight on the same replayer,
+which every fetch from that replayer waits for:
+up to five seconds when only workers use the replayer,
+and as long as the caller's deadline allows when a manual `Dequeue` or `DequeueByPriority` is creating the consumer.
 `client.Close()` stops the client's replay worker and its mirror replay worker,
 and waits that long for each of them that runs on NATS.
+A manual `Pending` or `PendingByCluster` does not hold `Stop()`:
+the worker's own reads of the stream's state wait for such a call, and stop waiting when the worker is stopped.
 
 Everything the worker calls synchronously runs on a goroutine that `Stop()` waits for,
 so none of it may call `Stop()` or the client's `Close()`:

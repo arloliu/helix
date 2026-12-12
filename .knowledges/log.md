@@ -214,3 +214,10 @@
   so a delay no longer wraps negative into a NAK with no delay.
   Every other entry that cites `replay/nats_worker.go` or `replay/worker.go` refreshes that digest only;
   the edits are those two loops, which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) records that a caller waiting for `infoMu` stops when its context ends, without reading the stream or keeping the lock,
+  that one finding it free takes it whatever its context, and that one `stream.Info` still runs at a time.
+  [NATS worker loop](/replay/nats-worker-loop.md) records that a depth read's wait for that lock ends with its context,
+  so a manual `Pending` that holds the lock does not hold `Worker.Stop`.
+  [NATS poison budget](/replay/nats-poison-budget.md), [NATS stream ownership](/replay/nats-stream-ownership.md)
+  and [Replay argument encoding](/replay/argument-encoding.md) refresh the `replay/nats.go` digest only;
+  the edits are the lock and the Godoc of `Pending` and `PendingByCluster`, which those entries do not describe.

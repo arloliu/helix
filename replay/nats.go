@@ -1734,6 +1734,9 @@ func (m *ReplayMessage) Term() error {
 // has no consumer-name collision to worry about — see [NATSReplayer.Dequeue]
 // for the collision that method has with a running [Worker].
 //
+// The replayer reads the stream's state one call at a time.
+// Pending returns when ctx ends, also while it waits for another call that is reading that state.
+//
 // Parameters:
 //   - ctx: Context for cancellation
 //
@@ -1913,6 +1916,9 @@ func (n *NATSReplayer) Config() NATSReplayerConfig {
 // The count is read from the stream rather than from this replayer's
 // consumers, so a freshly started process sees the durable backlog before
 // any worker has fetched from it.
+//
+// The replayer reads the stream's state one call at a time.
+// PendingByCluster returns when ctx ends, also while it waits for another call that is reading that state.
 //
 // Parameters:
 //   - ctx: Context for cancellation
