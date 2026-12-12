@@ -872,7 +872,7 @@ func calculateBackoff(attempt int, retryDelay, maxRetryDelay time.Duration) time
 
 	// Exponential backoff: delay * 2^(attempt-1)
 	for i := 1; i < attempt && delay < maxRetryDelay; i++ {
-		delay *= 2
+		delay = doubleWithin(delay, maxRetryDelay)
 	}
 
 	if delay > maxRetryDelay {
@@ -880,4 +880,14 @@ func calculateBackoff(attempt int, retryDelay, maxRetryDelay time.Duration) time
 	}
 
 	return delay
+}
+
+// doubleWithin returns twice d, or limit when the doubling would pass limit.
+// It compares before doubling, so a delay near the type's limit cannot wrap negative.
+func doubleWithin(d, limit time.Duration) time.Duration {
+	if d > limit/2 {
+		return limit
+	}
+
+	return d * 2
 }

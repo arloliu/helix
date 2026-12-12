@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1110,6 +1111,31 @@ func TestRedeliverySchedule(t *testing.T) {
 		"a max delay below AckWait collapses to AckWait")
 	assert.Len(t, redeliverySchedule(time.Millisecond, time.Hour), maxRedeliverySteps,
 		"the schedule is capped in length")
+	assert.Equal(t, []time.Duration{3 * time.Nanosecond, 6 * time.Nanosecond, 7 * time.Nanosecond},
+		redeliverySchedule(3*time.Nanosecond, 7*time.Nanosecond),
+		"a step of half the limit, rounded down, is still doubled, and the next is the limit")
+}
+
+// The schedule becomes the consumer's BackOff on the server,
+// so a maximum delay near the type's limit must not let a doubling wrap past it.
+// Each schedule here has room left, so it ends at that maximum.
+func TestRedeliveryScheduleSaturatesNearTheDurationLimit(t *testing.T) {
+	maxDelay := time.Duration(math.MaxInt64)
+	tests := []struct {
+		name    string
+		ackWait time.Duration
+		want    []time.Duration
+	}{
+		{"1<<62", 1 << 62, []time.Duration{1 << 62, maxDelay}},
+		{"1<<61", 1 << 61, []time.Duration{1 << 61, 1 << 62, maxDelay}},
+		{"3<<61", 3 << 61, []time.Duration{3 << 61, maxDelay}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, redeliverySchedule(tt.ackWait, maxDelay))
+		})
+	}
 }
 
 // The checked constructors reject an unknown policy and a non-positive
