@@ -547,27 +547,35 @@ func NewNATSReplayer(js jetstream.JetStream, opts ...NATSReplayerOption) (*NATSR
 		return nil, err
 	}
 
-	// Create or update the stream
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	streamConfig := jetstream.StreamConfig{
-		Name:        config.StreamName,
-		Description: "Helix dual-cluster replay queue",
-		Subjects:    []string{config.SubjectPrefix + ".*.*"}, // {prefix}.{priority}.{cluster}
-		Retention:   jetstream.WorkQueuePolicy,
-		MaxAge:      config.MaxAge,
-		MaxMsgs:     config.MaxMsgs,
-		MaxBytes:    config.MaxBytes,
-		Replicas:    config.Replicas,
-		Storage:     jetstream.FileStorage,
-		Discard:     config.DiscardPolicy,
-		Duplicates:  config.DuplicateWindow,
-	}
-
-	stream, err := js.CreateOrUpdateStream(ctx, streamConfig)
-	if err != nil {
-		return nil, fmt.Errorf("helix: failed to create/update stream: %w", err)
+	var stream jetstream.Stream
+	var err error
+	if config.BindExistingStream {
+		stream, err = bindNATSStream(ctx, js, &config)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Create or update the stream
+		streamConfig := jetstream.StreamConfig{
+			Name:        config.StreamName,
+			Description: "Helix dual-cluster replay queue",
+			Subjects:    []string{config.SubjectPrefix + ".*.*"}, // {prefix}.{priority}.{cluster}
+			Retention:   jetstream.WorkQueuePolicy,
+			MaxAge:      config.MaxAge,
+			MaxMsgs:     config.MaxMsgs,
+			MaxBytes:    config.MaxBytes,
+			Replicas:    config.Replicas,
+			Storage:     jetstream.FileStorage,
+			Discard:     config.DiscardPolicy,
+			Duplicates:  config.DuplicateWindow,
+		}
+		stream, err = js.CreateOrUpdateStream(ctx, streamConfig)
+		if err != nil {
+			return nil, fmt.Errorf("helix: failed to create/update stream: %w", err)
+		}
 	}
 
 	return &NATSReplayer{
@@ -576,6 +584,37 @@ func NewNATSReplayer(js jetstream.JetStream, opts ...NATSReplayerOption) (*NATSR
 		config:    config,
 		consumers: make(map[string]jetstream.Consumer),
 	}, nil
+}
+
+// bindNATSStream looks up the stream an administrator created and checks that it can serve as the replay queue.
+// The lookup is its only request, so it never creates, updates or deletes the stream.
+// On success it copies the stream's six settings into config,
+// as the server reports them: -1 for no limit, two minutes for a duplicate window left at zero.
+func bindNATSStream(ctx context.Context, js jetstream.JetStream, config *NATSReplayerConfig) (jetstream.Stream, error) {
+	stream, err := js.Stream(ctx, config.StreamName)
+	if errors.Is(err, jetstream.ErrStreamNotFound) {
+		return nil, fmt.Errorf("helix: replay stream %q not found; WithBindExistingStream never creates a stream: %w",
+			config.StreamName, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("helix: could not read the information of replay stream %q; "+
+			"an account without permission to read it fails the same way as an unreachable server: %w",
+			config.StreamName, err)
+	}
+
+	// Copied now, once: every depth read replaces the information the handle holds.
+	streamConfig := stream.CachedInfo().Config
+	if err := validateBoundStreamConfig(streamConfig, config.SubjectPrefix); err != nil {
+		return nil, fmt.Errorf("helix: replay stream %q cannot be bound: %w", config.StreamName, err)
+	}
+	config.MaxAge = streamConfig.MaxAge
+	config.MaxMsgs = streamConfig.MaxMsgs
+	config.MaxBytes = streamConfig.MaxBytes
+	config.Replicas = streamConfig.Replicas
+	config.DiscardPolicy = streamConfig.Discard
+	config.DuplicateWindow = streamConfig.Duplicates
+
+	return stream, nil
 }
 
 // newNATSReplayMessage builds the wire envelope of a payload, encoding

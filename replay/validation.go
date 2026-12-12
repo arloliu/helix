@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -213,6 +214,73 @@ func validateNATSReplayerBuilt(replayer *NATSReplayer) error {
 	}
 
 	return newOptionError(natsWorkerComponent, "replayer", "must be built by NewNATSReplayer")
+}
+
+// validateBoundStreamConfig reports every condition cfg fails for a stream a replayer binds to,
+// each naming the setting and the value found.
+// It judges the configuration alone, so it sends no request.
+func validateBoundStreamConfig(cfg jetstream.StreamConfig, prefix string) error {
+	var errList []error
+	if cfg.Retention != jetstream.WorkQueuePolicy {
+		errList = append(errList, fmt.Errorf("retention is %s, must be WorkQueue", cfg.Retention))
+	}
+
+	subjects := make([]string, 0, 4)
+	for _, priority := range []string{"high", "low"} {
+		for _, cluster := range []types.ClusterID{types.ClusterA, types.ClusterB} {
+			subjects = append(subjects, prefix+"."+priority+"."+string(cluster))
+		}
+	}
+	var uncovered []string
+	for _, subject := range subjects {
+		if !slices.ContainsFunc(cfg.Subjects, func(pattern string) bool { return subjectMatches(subject, pattern) }) {
+			uncovered = append(uncovered, subject)
+		}
+	}
+	if len(uncovered) > 0 {
+		errList = append(errList, fmt.Errorf("subjects %q do not cover %s", cfg.Subjects, strings.Join(uncovered, ", ")))
+	}
+	// An empty source transforms every subject the stream takes.
+	if t := cfg.SubjectTransform; t != nil &&
+		(t.Source == "" || slices.ContainsFunc(subjects, func(subject string) bool { return subjectMatches(subject, t.Source) })) {
+		errList = append(errList, fmt.Errorf("subject transform source %q rewrites the replay subjects", t.Source))
+	}
+
+	if cfg.Sealed {
+		errList = append(errList, errors.New("sealed is true, must be false"))
+	}
+	if cfg.Mirror != nil {
+		errList = append(errList, fmt.Errorf("mirror is set, of stream %q, must be unset", cfg.Mirror.Name))
+	}
+	if cfg.NoAck {
+		errList = append(errList, errors.New("no-ack is true, must be false"))
+	}
+	if cfg.ConsumerLimits.InactiveThreshold != 0 {
+		errList = append(errList, fmt.Errorf("consumer limits inactive threshold is %s, must be unset",
+			cfg.ConsumerLimits.InactiveThreshold))
+	}
+	if cfg.SubjectDeleteMarkerTTL != 0 {
+		errList = append(errList, fmt.Errorf("subject delete marker TTL is %s, must be unset", cfg.SubjectDeleteMarkerTTL))
+	}
+
+	return joinValidationErrors(errList...)
+}
+
+// subjectMatches reports whether the literal subject matches pattern,
+// in which "*" stands for one token and ">" for the one or more tokens that remain.
+func subjectMatches(subject, pattern string) bool {
+	tokens := strings.Split(subject, ".")
+	patternTokens := strings.Split(pattern, ".")
+	for i, p := range patternTokens {
+		if p == ">" {
+			return i < len(tokens)
+		}
+		if i >= len(tokens) || (p != "*" && p != tokens[i]) {
+			return false
+		}
+	}
+
+	return len(tokens) == len(patternTokens)
 }
 
 func isValidDiscardPolicy(policy jetstream.DiscardPolicy) bool {
