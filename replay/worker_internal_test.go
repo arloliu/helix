@@ -349,6 +349,25 @@ func gatedDepthReader(stream jetstream.Stream) *natsBackend {
 	}
 }
 
+// closeGateAfterTheFetch opens the cluster gate for the check before the first fetch and closes it from then on,
+// so the worker holds the batch it fetched behind the gate until it is stopped.
+// The returned channel closes once the worker is waiting at the gate.
+func closeGateAfterTheFetch(b *natsBackend) <-chan struct{} {
+	var gateCalls atomic.Int32
+	WithClusterGate(func(types.ClusterID) bool { return gateCalls.Add(1) == 1 })(b.config)
+
+	// The fetch returns messages, so the first wait the worker asks for is the hold's own.
+	held := make(chan struct{})
+	var first sync.Once
+	b.backoffWait = func(time.Duration) <-chan time.Time {
+		first.Do(func() { close(held) })
+
+		return nil // never fires; the test stops the worker
+	}
+
+	return held
+}
+
 // TestNATSBackend_StopCancelsADepthReadInFlightAndStartJoinsIt proves both halves of how start ends a depth read:
 // Stop cancels the read through its context, so a server that stops answering does not hold Stop for the read's timeout,
 // and start does not return while the goroutine that reads is still running.
@@ -433,20 +452,7 @@ func TestNATSBackend_ReadsDepthWhileTheFetchLoopIsBusy(t *testing.T) {
 		{
 			name: "a fetched batch is held behind a gate that closed after the fetch",
 			occupy: func(b *natsBackend) (<-chan struct{}, func()) {
-				// Open for the check before the fetch and closed from then on, so the fetched batch is held.
-				var gateCalls atomic.Int32
-				WithClusterGate(func(types.ClusterID) bool { return gateCalls.Add(1) == 1 })(b.config)
-
-				// The fetch returns messages, so the first wait the worker asks for is the hold's own.
-				held := make(chan struct{})
-				var first sync.Once
-				b.backoffWait = func(time.Duration) <-chan time.Time {
-					first.Do(func() { close(held) })
-
-					return nil // never fires; the test stops the worker
-				}
-
-				return held, func() {}
+				return closeGateAfterTheFetch(b), func() {}
 			},
 		},
 		{
@@ -761,3 +767,61 @@ func (l *recordingWorkerLogger) Error(msg string, kv ...any) {
 }
 
 func (l *recordingWorkerLogger) Fatal(msg string, kv ...any) { l.record("fatal", msg, kv) }
+
+// TestNATSWorker_WarnsOnceWhenAckWaitIsShortForAWorker proves the warning a worker logs when it is built:
+// one line that names WithAckWait, from either constructor,
+// when the replayer's AckWait leaves little room before a fetched message is first marked in progress,
+// and nothing for a value at the recommendation or unset.
+func TestNATSWorker_WarnsOnceWhenAckWaitIsShortForAWorker(t *testing.T) {
+	// A struct literal, because NewNATSReplayer refuses an AckWait and a request limit of zero.
+	replayerWith := func(ackWait time.Duration, limit int) *NATSReplayer {
+		replayer := newReplayerWithFakeConsumers(nil)
+		replayer.config.AckWait = ackWait
+		replayer.config.MaxRequestBatch = limit
+
+		return replayer
+	}
+	execute := func(context.Context, types.ReplayPayload) error { return nil }
+	unchecked := func(r *NATSReplayer, opts ...WorkerOption) *Worker { return NewNATSWorker(r, execute, opts...) }
+	checked := func(r *NATSReplayer, opts ...WorkerOption) *Worker {
+		worker, err := NewNATSWorkerChecked(r, execute, opts...)
+		require.NoError(t, err)
+
+		return worker
+	}
+
+	tests := []struct {
+		name      string
+		build     func(r *NATSReplayer, opts ...WorkerOption) *Worker
+		replayer  *NATSReplayer
+		batchSize int
+		// wantAckWait and wantBatchSize are the warnings expected that name each option; no other warning is logged.
+		wantAckWait, wantBatchSize int
+	}{
+		{name: "one second", build: unchecked, replayer: replayerWith(time.Second, 0), batchSize: 100, wantAckWait: 1},
+		{name: "one nanosecond", build: unchecked, replayer: replayerWith(time.Nanosecond, 0), batchSize: 100, wantAckWait: 1},
+		{name: "two nanoseconds", build: unchecked, replayer: replayerWith(2*time.Nanosecond, 0), batchSize: 100, wantAckWait: 1},
+		{name: "just under the recommendation", build: unchecked, replayer: replayerWith(2*time.Second-1, 0), batchSize: 100, wantAckWait: 1},
+		{name: "at the recommendation", build: unchecked, replayer: replayerWith(2*time.Second, 0), batchSize: 100},
+		{name: "unset", build: unchecked, replayer: replayerWith(0, 0), batchSize: 100},
+		{name: "a nil replayer", build: unchecked, replayer: nil, batchSize: 100},
+		{
+			name:  "a batch size above the request limit as well",
+			build: unchecked, replayer: replayerWith(time.Second, 10), batchSize: 50,
+			wantAckWait: 1, wantBatchSize: 1,
+		},
+		{name: "the checked constructor", build: checked, replayer: replayerWith(time.Second, 0), batchSize: 100, wantAckWait: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := &recordingWorkerLogger{}
+
+			worker := tt.build(tt.replayer, WithBatchSize(tt.batchSize), WithWorkerLogger(logger))
+
+			require.NotNil(t, worker)
+			require.Len(t, logger.matching("warn", "WithAckWait"), tt.wantAckWait)
+			require.Len(t, logger.matching("warn", "WithBatchSize"), tt.wantBatchSize)
+			require.Len(t, logger.matching("warn", ""), tt.wantAckWait+tt.wantBatchSize, "no other warning is logged")
+		})
+	}
+}

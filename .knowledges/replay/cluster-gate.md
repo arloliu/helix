@@ -10,7 +10,7 @@ sources:
   - {resource: replay/memory_worker.go, digest: sha256:7d991eff87fff77b, revision: 9416532}
   - {resource: replay/memory_retained.go, digest: sha256:1f89f1568b1bec61, revision: 9416532}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
-  - {resource: replay/nats_worker.go, digest: sha256:5a6b9feb8819caa1, revision: 9416532}
+  - {resource: replay/nats_worker.go, digest: sha256:cc41f631931128f4, revision: 9416532}
   - {resource: wiring.go, digest: sha256:e1c21ce777574c9b, revision: 9416532}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 6d03193}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 6d03193}
@@ -45,9 +45,11 @@ Because a re-parked item never leaves the loop, `runRetained` checks `stopping` 
 A bounded retry waits in `waitUngated`, polling every `PollInterval`, without counting an attempt.
 
 The NATS loop skips the fetch for a gated cluster so messages stay server-side.
-A batch already fetched when the gate closes is held by `holdWhileGated`: every unprocessed message's `InProgress` is refreshed at once and then once per `AckWait/3`,
-and the gate is polled every `min(PollInterval, AckWait/3)`, so a `PollInterval` longer than `AckWait` cannot let a lease expire;
-with `AckWait` unset both cadences fall back to `PollInterval`.
+A batch already fetched when the gate closes is held by `holdWhileGated`,
+which asks the gate again every `PollInterval` and sends nothing to the server.
+What keeps the held messages from being redelivered is the cluster's lease.
+It marks everything the cluster goroutine holds in progress at the hand-over of the batch and then every third of `AckWait`,
+whatever `PollInterval` is (see [NATS worker loop](/replay/nats-worker-loop.md)).
 Nothing is NAK'd while held, and a stop NAKs each unprocessed message once through `nakTail`.
 
 Per-cluster loops do not make the gate redundant: they keep a hung cluster from holding its sibling's payloads, while the gate is what stops the worker spending attempts, log volume and (under `RetryBounded`) the attempt budget on a cluster already known to be bad.

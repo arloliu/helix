@@ -30,6 +30,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,8 +56,10 @@ import (
 // order — no extra synchronization or sleeping is needed to prove "X
 // happened before Y".
 type testEvent struct {
-	kind string // "fetch", "execute", "ack", "nak", "term", or "backoff"
-	id   int    // message/payload identity for "execute"/"ack"/"nak"/"term"; unused for "fetch"/"backoff"
+	// kind is "fetch", "execute", "progress", "ack", "nak", "nak-delayed", "term" or "backoff",
+	// or a name a test gives to a step of its own.
+	kind string
+	id   int // message/payload identity; unused for "fetch", "backoff" and a test's own steps
 }
 
 // eventTimeout bounds every wait on the worker goroutine's event log. It is
@@ -267,11 +270,12 @@ func (b *fakeMessageBatch) Error() error { return b.err }
 type fakeMsg struct {
 	jetstream.Msg
 	data    []byte
-	termErr error // returned by Term, so a test can refuse a termination
+	seq     uint64 // the stream sequence Metadata reports
+	termErr error  // returned by Term, so a test can refuse a termination
 }
 
 func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
-	return &jetstream.MsgMetadata{NumDelivered: 1}, nil
+	return &jetstream.MsgMetadata{NumDelivered: 1, Sequence: jetstream.SequencePair{Stream: m.seq}}, nil
 }
 
 func (m *fakeMsg) Data() []byte { return m.data }
@@ -286,42 +290,52 @@ func (m *fakeMsg) InProgress() error { return nil }
 
 func (m *fakeMsg) Term() error { return m.termErr }
 
-// fakeTrackedMsg is a fakeMsg variant that reports every Ack/Nak/Term call
-// on events, tagged with id, so a test can match a specific message's
-// settlement to the execute() call that ran it and observe the order of
-// both relative to subsequent Fetch calls.
+// fakeTrackedMsg is a fakeMsg variant that reports every Ack/Nak/Term and InProgress call on events, tagged with id,
+// so a test can match a specific message's settlement to the execute() call that ran it
+// and observe the order of both relative to subsequent Fetch calls.
+// It reports every InProgress call, also one that follows a settlement:
+// the real client refuses some of those, and a test must see what the worker sent.
 type fakeTrackedMsg struct {
 	jetstream.Msg
 	id      int
+	seq     uint64 // the stream sequence Metadata reports
 	data    []byte
 	events  chan testEvent
 	termErr error // returned by Term, so a test can refuse a termination
+	// after, when set, is called once a call has reported its event, and its error is what the call returns.
+	// A test parks a call in it, or fails one.
+	after func(ev testEvent) error
 }
 
 func (m *fakeTrackedMsg) Metadata() (*jetstream.MsgMetadata, error) {
-	return &jetstream.MsgMetadata{NumDelivered: 1}, nil
+	return &jetstream.MsgMetadata{NumDelivered: 1, Sequence: jetstream.SequencePair{Stream: m.seq}}, nil
 }
 
 func (m *fakeTrackedMsg) Data() []byte { return m.data }
 
-func (m *fakeTrackedMsg) Ack() error {
-	m.events <- testEvent{kind: "ack", id: m.id}
+// report sends the event of one call and returns what the call returns.
+func (m *fakeTrackedMsg) report(kind string) error {
+	ev := testEvent{kind: kind, id: m.id}
+	m.events <- ev
+	if m.after != nil {
+		return m.after(ev)
+	}
 
 	return nil
 }
 
-func (m *fakeTrackedMsg) NakWithDelay(time.Duration) error { return m.Nak() }
+func (m *fakeTrackedMsg) Ack() error { return m.report("ack") }
 
-func (m *fakeTrackedMsg) InProgress() error { return nil }
+func (m *fakeTrackedMsg) Nak() error { return m.report("nak") }
 
-func (m *fakeTrackedMsg) Nak() error {
-	m.events <- testEvent{kind: "nak", id: m.id}
+func (m *fakeTrackedMsg) NakWithDelay(time.Duration) error { return m.report("nak-delayed") }
 
-	return nil
-}
+func (m *fakeTrackedMsg) InProgress() error { return m.report("progress") }
 
 func (m *fakeTrackedMsg) Term() error {
-	m.events <- testEvent{kind: "term", id: m.id}
+	if err := m.report("term"); err != nil {
+		return err
+	}
 
 	return m.termErr
 }
@@ -337,7 +351,7 @@ func fakeBatchWithMessagesAndError(t *testing.T, n int, batchErr error) jetstrea
 		natsMsg := makeSimpleNATSMsg(t, "INSERT partial", i)
 		data, err := natsMsg.MarshalMsg(nil)
 		require.NoError(t, err)
-		ch <- &fakeMsg{data: data}
+		ch <- &fakeMsg{data: data, seq: uint64(i + 1)}
 	}
 	close(ch)
 
@@ -349,19 +363,49 @@ func fakeBatchWithMessagesAndError(t *testing.T, n int, batchErr error) jetstrea
 // index (see payloadTestID) and its Ack/Nak/Term calls are reported on
 // events, so a test can assert exactly-once execution and settlement
 // ordering without depending on msgp argument round-tripping.
+// Message i is delivered under stream sequence i+1; zero is not a sequence a stream assigns.
 func fakeBatchWithTrackedMessages(t *testing.T, n int, batchErr error, events chan testEvent) jetstream.MessageBatch {
 	t.Helper()
 
-	ch := make(chan jetstream.Msg, n)
-	for i := range n {
-		natsMsg := makeSimpleNATSMsg(t, fmt.Sprintf("INSERT partial %d", i))
-		data, err := natsMsg.MarshalMsg(nil)
-		require.NoError(t, err)
-		ch <- &fakeTrackedMsg{id: i, data: data, events: events}
+	batch := trackedBatch(trackedMsgs(t, n, events)...)
+	batch.err = batchErr
+
+	return batch
+}
+
+// trackedMsgs builds n tracked messages: message i carries id i and is delivered under stream sequence i+1.
+func trackedMsgs(t *testing.T, n int, events chan testEvent) []*fakeTrackedMsg {
+	t.Helper()
+
+	msgs := make([]*fakeTrackedMsg, n)
+	for i := range msgs {
+		msgs[i] = trackedMsg(t, i, uint64(i+1), events)
+	}
+
+	return msgs
+}
+
+// trackedMsg builds the message fakeBatchWithTrackedMessages fills its batches with:
+// a valid payload whose query encodes id (see payloadTestID), delivered under stream sequence seq.
+func trackedMsg(t *testing.T, id int, seq uint64, events chan testEvent) *fakeTrackedMsg {
+	t.Helper()
+
+	natsMsg := makeSimpleNATSMsg(t, fmt.Sprintf("INSERT partial %d", id))
+	data, err := natsMsg.MarshalMsg(nil)
+	require.NoError(t, err)
+
+	return &fakeTrackedMsg{id: id, seq: seq, data: data, events: events}
+}
+
+// trackedBatch builds a fetch result that yields msgs, in order, and then ends without an error.
+func trackedBatch(msgs ...*fakeTrackedMsg) *fakeMessageBatch {
+	ch := make(chan jetstream.Msg, len(msgs))
+	for _, msg := range msgs {
+		ch <- msg
 	}
 	close(ch)
 
-	return &fakeMessageBatch{ch: ch, err: batchErr}
+	return &fakeMessageBatch{ch: ch}
 }
 
 // payloadTestID extracts the numeric identity encoded by
@@ -396,6 +440,9 @@ func newReplayerWithFakeConsumers(consumers map[string]jetstream.Consumer) *NATS
 func newReplayerWithFakeConsumer(consumerName string, consumer jetstream.Consumer) *NATSReplayer {
 	return newReplayerWithFakeConsumers(map[string]jetstream.Consumer{consumerName: consumer})
 }
+
+// bothRetryPolicies names the two retry policies, for a test whose claim holds under either.
+var bothRetryPolicies = map[string]ReplayRetryPolicy{"RetryWhileRetained": RetryWhileRetained, "RetryBounded": RetryBounded}
 
 func newTestNATSBackendConfig() WorkerConfig {
 	cfg := DefaultWorkerConfig()
@@ -915,5 +962,72 @@ func TestFetch_TerminatesBatchAboveTheLimit(t *testing.T) {
 			require.ErrorIs(t, callbackErrs[0], termErr)
 			require.Equal(t, int32(1), counter.termFailed.Load())
 		})
+	}
+}
+
+// TestNATSBackend_FetchedMessageIsUnmarkedUntilItsBatchIsHandedOver pins a limit of the lease as it is.
+// A message is covered from the hand-over of its batch, and the fetch that carries it has to end first:
+// while OnCorruptMessage blocks inside the fetch, nothing marks a valid message of the same batch,
+// whether the fetch has already read it or it is still waiting unread behind the corrupt one.
+// Once the callback returns, the hand-over marks the message before its first attempt, under either retry policy.
+func TestNATSBackend_FetchedMessageIsUnmarkedUntilItsBatchIsHandedOver(t *testing.T) {
+	tests := []struct {
+		name         string
+		corruptFirst bool
+	}{
+		{name: "the valid message was read before the corrupt one"},
+		{name: "the valid message is unread behind the corrupt one", corruptFirst: true},
+	}
+	for _, tt := range tests {
+		for policyName, policy := range bothRetryPolicies {
+			t.Run(tt.name+", "+policyName, func(t *testing.T) {
+				history := newEventHistory()
+				valid := trackedMsg(t, 0, 1, history.events)
+				corrupt := &fakeTrackedMsg{id: 1, seq: 2, data: invalidMsgpBytes, events: history.events}
+				// Both messages are in the batch before the fetch reads either.
+				batch := trackedBatch(valid, corrupt)
+				if tt.corruptFirst {
+					batch = trackedBatch(corrupt, valid)
+				}
+				cfg := newTestNATSBackendConfig()
+				cfg.RetryPolicy = policy
+				b, seam := leasedBackend(&cfg, batch)
+				blocked := make(chan struct{})
+				release := sync.OnceFunc(func() { close(blocked) })
+				entered, left := testEvent{kind: "the callback is entered"}, testEvent{kind: "the callback returns"}
+				b.replayer.config.OnCorruptMessage = func(error) {
+					history.events <- entered
+					<-blocked
+					history.events <- left
+				}
+				executed := testEvent{kind: "execute", id: 0}
+				b.execute = func(_ context.Context, payload types.ReplayPayload) error {
+					history.events <- testEvent{kind: "execute", id: payloadTestID(t, payload)}
+
+					return nil
+				}
+				stop, returned := runStart(t, b)
+				t.Cleanup(release) // registered after the join, so it runs before it
+
+				history.await(t, entered)
+				// One sweep runs to its end while the callback is blocked: the loop takes the second tick only after it.
+				for range 2 {
+					seam.tick(t, natsLeaseLoop, types.ClusterA)
+				}
+				release()
+				history.await(t, executed)
+
+				stop()
+				awaitClosed(t, returned, "start must return once the worker is stopped")
+				all := history.complete()
+				mark := testEvent{kind: "progress", id: 0}
+				callbackEnd, attempt := slices.Index(all, left), slices.Index(all, executed)
+				require.Zero(t, countEvents(all[:callbackEnd], mark),
+					"nothing marks a fetched message before its batch is handed over, in %v", all)
+				// How many marks follow the hand-over is not pinned: the second sweep may still have been running.
+				require.Positive(t, countEvents(all[callbackEnd:attempt], mark),
+					"the hand-over marks the message before its first attempt, in %v", all)
+			})
+		}
 	}
 }

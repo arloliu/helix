@@ -20,12 +20,26 @@ const depthRefreshInterval = time.Second
 // The tick seam uses it to tell the loops of one cluster apart.
 type natsLoop int
 
-// natsHousekeepingLoop is the loop that keeps a cluster's gauges current while the fetch loop is busy.
-const natsHousekeepingLoop natsLoop = iota
+const (
+	// natsHousekeepingLoop is the loop that keeps a cluster's gauges current while the fetch loop is busy.
+	natsHousekeepingLoop natsLoop = iota
+	// natsLeaseLoop is the loop that keeps the messages a cluster goroutine holds marked in progress.
+	natsLeaseLoop
+)
 
 // maxRedeliverySteps caps the length of the server-side redelivery schedule
 // handed to a consumer under RetryWhileRetained.
 const maxRedeliverySteps = 8
+
+// minLeaseInterval is the shortest time between two sweeps of a lease.
+// A third of a very short AckWait rounds to zero, and a ticker panics on a zero interval.
+const minLeaseInterval = 10 * time.Millisecond
+
+// recommendedWorkerAckWait is the AckWait below which a worker warns when it is built.
+// A message is first marked in progress once the fetch that carried it has ended,
+// and a fetch the server does not fill lasts about a second,
+// so a shorter AckWait leaves little or no room before that mark.
+const recommendedWorkerAckWait = 2 * time.Second
 
 // natsBackend implements workerBackend for NATSReplayer.
 type natsBackend struct {
@@ -61,10 +75,109 @@ type natsBackend struct {
 	// waits on the channel it gets back between passes, and calls the returned function as it returns.
 	// Production code leaves it nil.
 	loopTicks func(loop natsLoop, cluster types.ClusterID, interval time.Duration) (<-chan time.Time, func())
+
+	// leases holds, per cluster, the messages that cluster's goroutine has fetched and not yet settled.
+	// The worker constructor fills it.
+	// A backend without a lease for a cluster marks nothing for it and runs no lease loop.
+	leases map[types.ClusterID]*natsLease
 }
 
 // Compile-time assertion that natsBackend implements workerBackend.
 var _ workerBackend = (*natsBackend)(nil)
+
+// natsLease is the set of messages one cluster goroutine has fetched and not yet settled.
+// While a message is in it, the cluster's lease loop marks it in progress on every sweep,
+// so the server does not redeliver it however long its batch takes.
+//
+// A message enters at the hand-over of its batch and leaves inside its own settle call, before the settle is published.
+// The mutex orders the two: a sweep holds it from its first mark to its last,
+// so a release waits for a sweep in progress, and a sweep that starts later no longer sees the message.
+// A mark must never follow a settle of the same message,
+// because the server would read it as a new deadline and replace the delay of a delayed NAK with a full AckWait.
+//
+// The lease is keyed by stream sequence because the server is:
+// two deliveries of one message are one entry, and settling either of them releases it.
+type natsLease struct {
+	mu sync.Mutex
+	// held maps a stream sequence to the in-progress call of the latest delivery handed over for it.
+	held map[uint64]func() error
+}
+
+func newNATSLease() *natsLease {
+	return &natsLease{held: make(map[uint64]func() error)}
+}
+
+// handOver takes a fetched batch into the lease and marks each of its messages in progress once.
+// It also replaces each message's settle functions with ones that release the message first,
+// so every path that settles a message lets go of it before the settle is published.
+// A message whose metadata could not be read has sequence zero, which is never a real sequence, and is not held.
+//
+// Returns:
+//   - []error: The marks that failed, nil when every mark was sent
+func (l *natsLease) handOver(msgs []ReplayMessage) []error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var failed []error
+	for i := range msgs {
+		seq := msgs[i].StreamSequence
+		if seq == 0 {
+			continue
+		}
+		// The delivery as it was fetched keeps its own functions; the message the worker settles gets the wrapped ones.
+		delivery := msgs[i]
+		msgs[i].ackFunc = func() error { l.release(seq); return delivery.Ack() }
+		msgs[i].nakFunc = func() error { l.release(seq); return delivery.Nak() }
+		msgs[i].nakWithDelayFunc = func(delay time.Duration) error { l.release(seq); return delivery.NakWithDelay(delay) }
+		msgs[i].termFunc = func() error { l.release(seq); return delivery.Term() }
+
+		l.held[seq] = delivery.InProgress
+		if err := delivery.InProgress(); err != nil {
+			failed = append(failed, err)
+		}
+	}
+
+	return failed
+}
+
+// sweep marks every held message in progress once.
+//
+// Returns:
+//   - []error: The marks that failed, nil when every mark was sent
+func (l *natsLease) sweep() []error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var failed []error
+	for _, mark := range l.held {
+		if err := mark(); err != nil {
+			failed = append(failed, err)
+		}
+	}
+
+	return failed
+}
+
+// release lets a message go.
+// It returns once no sweep is marking the message and none will mark it again.
+func (l *natsLease) release(seq uint64) {
+	l.mu.Lock()
+	delete(l.held, seq)
+	l.mu.Unlock()
+}
+
+// leaseInterval returns the time between two sweeps of a lease for a consumer's AckWait.
+// It is a third of AckWait, so a sweep that does not reach the server leaves a third of AckWait of slack for the next one.
+// An AckWait that is not set is read as the default.
+// The result is never under minLeaseInterval,
+// so with an AckWait under three times that floor the marks are further apart than a third of it.
+func leaseInterval(ackWait time.Duration) time.Duration {
+	if ackWait <= 0 {
+		ackWait = DefaultNATSReplayerConfig().AckWait
+	}
+
+	return max(ackWait/3, minLeaseInterval)
+}
 
 func (b *natsBackend) numWorkers() int {
 	return 2 // One per cluster
@@ -103,6 +216,11 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 		housekeeping.Wait()
 	}()
 
+	// The lease loop is stopped only here, after the fetch loop below has returned and settled what it held,
+	// and not by Stop itself: a batch being returned to the server stays marked until its last message is released.
+	stopLease := b.startLease(cluster)
+	defer stopLease()
+
 	highProcessed := 0
 	ratio := b.config.HighPriorityRatio
 	if ratio <= 0 {
@@ -140,6 +258,7 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 		// otherwise each occurrence would burn a JetStream delivery attempt
 		// without execute() ever running on the fetched messages.
 		if len(result.msgs) > 0 {
+			b.handOver(cluster, result.msgs)
 			b.processMessages(base, result.msgs, retained)
 		}
 
@@ -171,6 +290,64 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 			}
 		}
 	}
+}
+
+// startLease starts the loop that keeps what one cluster goroutine holds marked in progress.
+// The returned function stops the loop and waits for it to return.
+// A backend without a lease for the cluster starts nothing.
+func (b *natsBackend) startLease(cluster types.ClusterID) (stop func()) {
+	lease := b.leases[cluster]
+	if lease == nil {
+		return func() {}
+	}
+
+	done := make(chan struct{})
+	var loop sync.WaitGroup
+	loop.Go(func() { b.keepLease(lease, cluster, done) })
+
+	return func() {
+		close(done)
+		loop.Wait()
+	}
+}
+
+// keepLease sweeps a cluster's lease on every tick of the lease interval until done closes.
+// It does nothing else, and it reads nothing from the server: a mark must never wait behind a slow request.
+// A sweep slower than the interval delays the next one, and the ticks in between are dropped.
+func (b *natsBackend) keepLease(lease *natsLease, cluster types.ClusterID, done <-chan struct{}) {
+	ticks, stopTicks := b.ticker(natsLeaseLoop, cluster, leaseInterval(b.replayer.config.AckWait))
+	defer stopTicks()
+
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticks:
+			b.logFailedMarks(cluster, lease.sweep())
+		}
+	}
+}
+
+// handOver gives a fetched batch to its cluster's lease before the worker does anything with it.
+// From here on every message of the batch is kept in progress until it is settled.
+// A backend without a lease for the cluster leaves the batch as it was fetched.
+func (b *natsBackend) handOver(cluster types.ClusterID, msgs []ReplayMessage) {
+	if lease := b.leases[cluster]; lease != nil {
+		b.logFailedMarks(cluster, lease.handOver(msgs))
+	}
+}
+
+// logFailedMarks reports the marks one hand-over or one sweep could not send, as one line with their number.
+// It runs after the lease has let go of its mutex, so a logger that blocks delays the next sweep and never a settle.
+func (b *natsBackend) logFailedMarks(cluster types.ClusterID, failed []error) {
+	if len(failed) == 0 {
+		return
+	}
+	b.config.Logger.Debug("failed to mark held replay messages in progress",
+		"cluster", b.clusterName(cluster),
+		"failed", len(failed),
+		"error", failed[0].Error(),
+	)
 }
 
 // stopping reports whether Stop has been called.
@@ -332,9 +509,11 @@ func (b *natsBackend) dequeueHighFirst(ctx context.Context, cluster types.Cluste
 // An attempt that ctx cancels is treated the same way:
 // the message was not tried, so it is not charged a failure.
 //
-// Under RetryWhileRetained every message is marked in progress before it
-// is executed, so a slow batch is not redelivered while it is still being
-// worked through, and failures are settled by settleRetained.
+// Nothing here marks a message in progress.
+// A batch that start fetched was handed to the cluster's lease first,
+// which keeps every message of it marked until the message is settled, under either retry policy.
+//
+// Under RetryWhileRetained failures are settled by settleRetained.
 func (b *natsBackend) processMessages(ctx context.Context, msgs []ReplayMessage, retained bool) {
 	for i, msg := range msgs {
 		select {
@@ -350,14 +529,6 @@ func (b *natsBackend) processMessages(ctx context.Context, msgs []ReplayMessage,
 			return
 		}
 
-		if retained {
-			if progressErr := msg.InProgress(); progressErr != nil {
-				b.config.Logger.Debug("failed to mark replay message in progress",
-					"cluster", b.clusterName(msg.Payload.TargetCluster),
-					"error", progressErr.Error(),
-				)
-			}
-		}
 		b.config.observeAge(msg.Payload)
 
 		start := time.Now()
@@ -446,48 +617,22 @@ func (b *natsBackend) nakTail(tail []ReplayMessage) {
 	}
 }
 
-// holdWhileGated keeps a fetched batch alive while the gate refuses its
-// cluster: every unprocessed message is marked in progress at a fraction
-// of the consumer's AckWait so nothing is redelivered or charged a delivery
-// while parked. It returns true once the gate permits execution and false
-// when the worker stops first.
+// holdWhileGated keeps a fetched batch with the worker while the gate refuses its cluster,
+// asking the gate again every PollInterval.
+// It sends nothing to the server: the cluster's lease keeps the parked messages marked in progress,
+// so nothing is redelivered or charged a delivery while it waits.
+// It returns true once the gate permits execution and false when the worker stops first.
 func (b *natsBackend) holdWhileGated(tail []ReplayMessage) bool {
 	cluster := tail[0].Payload.TargetCluster
-	if b.config.allows(cluster) {
-		return true
-	}
-	// The acknowledgement timers are refreshed once a third of AckWait
-	// has passed, so a long quarantine does not turn into a stream of
-	// InProgress calls, and the gate is polled at least that often so a
-	// PollInterval longer than AckWait cannot let a lease expire.
-	pollEvery := b.config.PollInterval
-	refreshEvery := pollEvery
-	if ackWait := b.replayer.config.AckWait; ackWait > 0 {
-		refreshEvery = ackWait / 3
-		pollEvery = min(pollEvery, refreshEvery)
-	}
-	var lastRefresh time.Time
-	for {
-		if time.Since(lastRefresh) >= refreshEvery {
-			lastRefresh = time.Now()
-			for _, msg := range tail {
-				if err := msg.InProgress(); err != nil {
-					b.config.Logger.Debug("failed to mark gated replay message in progress",
-						"cluster", b.clusterName(cluster),
-						"error", err.Error(),
-					)
-				}
-			}
-		}
+	for !b.config.allows(cluster) {
 		select {
 		case <-b.stopCh:
 			return false
-		case <-b.after(pollEvery):
-		}
-		if b.config.allows(cluster) {
-			return true
+		case <-b.after(b.config.PollInterval):
 		}
 	}
+
+	return true
 }
 
 // settleRetained handles a failed attempt under RetryWhileRetained: a
@@ -788,11 +933,22 @@ func newNATSWorkerWithConfig(
 		stopCh:      w.stopCh,
 		wg:          &w.wg,
 		deadLetters: make(map[uint64]int),
+		leases: map[types.ClusterID]*natsLease{
+			types.ClusterA: newNATSLease(),
+			types.ClusterB: newNATSLease(),
+		},
 	}
 
 	backend.emitter = &w.emitter
 	w.backend = backend
 	if replayer != nil {
+		if ackWait := replayer.config.AckWait; ackWait > 0 && ackWait < recommendedWorkerAckWait {
+			config.Logger.Warn("replayer AckWait is short for a replay worker: "+
+				"a fetched message can be redelivered before the worker first marks it in progress; raise WithAckWait",
+				"ackWait", ackWait.String(),
+				"recommended", recommendedWorkerAckWait.String(),
+			)
+		}
 		replayer.setCorruptObserver(backend.observeCorrupt)
 		if config.RetryPolicy == RetryWhileRetained {
 			replayer.enableRetainedDelivery(

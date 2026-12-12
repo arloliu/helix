@@ -69,3 +69,12 @@
 * **Update**: [Replay argument encoding](/replay/argument-encoding.md), [Cluster gate](/replay/cluster-gate.md) and [Client lifecycle order](/root/client-lifecycle-order.md) refresh digests only;
   the edits to the files they cite add the pull request cap, its construction check and doc comments,
   which those entries do not describe.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) adds the lease:
+  the per-cluster set of held messages keyed by stream sequence, the hand-over and the sweep every third of `AckWait`,
+  the release before every settle publish, the window before the hand-over that nothing covers,
+  and why `start` and not `Stop` ends the lease loop.
+* **Update**: [Cluster gate](/replay/cluster-gate.md) no longer says the gate hold refreshes its batch
+  or polls at a fraction of `AckWait`:
+  `holdWhileGated` polls the gate every `PollInterval` and sends nothing, and the lease keeps the held batch in progress.
+* **Update**: [Replay argument encoding](/replay/argument-encoding.md) refreshes the `replay/nats.go` digest only;
+  the edit rewrites the `AckWait` doc comments, which that entry does not describe.

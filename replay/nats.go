@@ -79,9 +79,13 @@ type NATSReplayerConfig struct {
 	// Default: 100
 	MaxRequestBatch int
 
-	// AckWait is how long the server waits for acknowledgment before
-	// redelivering a message. Should be longer than your expected
-	// processing time.
+	// AckWait is how long the server waits for an acknowledgment before it redelivers a message.
+	// A [Worker] keeps the messages it has fetched marked in progress from the moment a batch is handed to it,
+	// so for a worker AckWait covers the time before that hand-over and not the time a batch takes;
+	// 2s or more is recommended.
+	// For a caller of Dequeue or DequeueByPriority it must be longer than the time the caller takes to settle a message.
+	// Every process that shares the stream must set the same value;
+	// see [WithAckWait].
 	// Default: 30 seconds
 	AckWait time.Duration
 
@@ -338,11 +342,29 @@ func WithMaxRequestBatch(n int) NATSReplayerOption {
 	}
 }
 
-// WithAckWait sets how long the server waits for acknowledgment before redelivery.
+// WithAckWait sets how long the server waits for an acknowledgment before it redelivers a message.
 //
-// This should be set longer than your expected message processing time to avoid
-// unnecessary redeliveries. If processing takes longer than AckWait, the message
-// will be redelivered even if still being processed.
+// A [Worker] built on the replayer does not need AckWait to cover the time a batch takes.
+// When a fetched batch is handed to the worker, every message of it is marked in progress,
+// and the mark is renewed every third of AckWait, and never more often than every 10ms, until the message is settled.
+// The worker loses a message it still holds only when no mark for it reaches the server for a whole AckWait,
+// as happens while the connection is down or the process is stalled.
+//
+// No mark covers the time before the hand-over:
+// the rest of the fetch that delivered the message, the decoding of its batch,
+// and every [WithOnCorruptMessage] callback the batch causes.
+// A message whose AckWait runs out in that time is redelivered while the worker still holds it,
+// so it is attempted twice, and under [RetryBounded] it has spent a delivery.
+// 2s or more is recommended for a worker, and a worker built on a replayer with a shorter AckWait logs one warning.
+// With an AckWait under 30ms the marks are further apart than a third of it.
+//
+// Nothing marks the messages that [NATSReplayer.Dequeue] and [NATSReplayer.DequeueByPriority] return.
+// For a caller of those, AckWait must be longer than the time the caller takes to settle a message.
+//
+// Every process that shares the stream must set the same value.
+// The server applies the AckWait stored on the shared consumers, which another process may have written,
+// while each worker spaces its marks for its own value:
+// a worker whose value is three times the stored one or more renews its marks too late to keep what it holds.
 //
 // Parameters:
 //   - d: Acknowledgment wait duration (default: 30 seconds)
