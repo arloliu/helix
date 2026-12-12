@@ -1452,7 +1452,8 @@ func TestNATSBackend_StopWithdrawsTheConsumerGaugesAfterTheLastCheck(t *testing.
 	})
 }
 
-// TestNATSBackend_TwoWorkersOnOneCollectorShareTheConsumerSeries pins a gap that is stated and not closed.
+// TestNATSBackend_TwoWorkersOnOneCollectorShareTheConsumerSeries pins the behaviour
+// that docs/replay-system.md ("Monitor Replay Queue Depth") tells a caller to avoid with a collector per worker.
 // The series are labelled by cluster and priority, with no label for a worker,
 // so two workers that report to one collector write the same series:
 // the worker that stops withdraws series the other still reports, until the other's next check publishes them again.
