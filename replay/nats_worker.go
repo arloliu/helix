@@ -71,10 +71,12 @@ type natsBackend struct {
 	// marked dead-letter under RetryWhileRetained. Both cluster goroutines
 	// share it; sequence numbers are unique across the stream. It is not
 	// persisted, so a restart resets the poison budget.
-	// An entry is dropped when its message is terminated, and — under
-	// WithEvictionWatch — when the stream reports it no longer holds the
-	// sequence, so a message the stream removed by MaxAge, DiscardOld or a
-	// purge does not keep its budget for the process's lifetime.
+	// An entry is dropped when its message is terminated,
+	// and when the stream reports it no longer holds the sequence:
+	// on each successful depth read of either cluster, and under WithEvictionWatch on each poll.
+	// So a message the stream removed by MaxAge, DiscardOld or a purge does not keep its budget for the process's lifetime.
+	// Either report can arrive while a cluster goroutine still holds a delivery of that sequence,
+	// whose next dead-letter verdict then starts a new count.
 	dlMu        sync.Mutex
 	deadLetters map[uint64]int
 
@@ -415,7 +417,7 @@ func (b *natsBackend) housekeep(ctx context.Context, cluster types.ClusterID) {
 }
 
 // housekeepingPass runs the steps of one housekeeping pass that are due, each read under its own deadline.
-// The depth read is due on every pass.
+// The depth read, which also releases dead-letter counts, is due on every pass.
 // The consumer check is due once checkDue has passed on the clock.
 // Its interval is measured on the clock and not counted in ticks,
 // because a pass slower than a tick drops the ticks in between.
@@ -857,10 +859,12 @@ func (b *natsBackend) recordDrop(msg ReplayMessage, err error, reason string) {
 	)
 }
 
-// reportDepth publishes the outstanding message count for a cluster as the queue depth gauge.
-// A read that fails, or that Stop cancels, publishes nothing.
+// reportDepth publishes the outstanding message count for a cluster as the queue depth gauge,
+// and releases the dead-letter counts of the sequences below the stream's first sequence, which the same reply carries.
+// A read that fails, or that Stop cancels, publishes and releases nothing.
+// The release covers the whole stream, so each cluster's read releases the counts of both clusters.
 func (b *natsBackend) reportDepth(ctx context.Context, cluster types.ClusterID) {
-	depth, err := b.replayer.PendingByCluster(ctx, cluster)
+	depth, firstSeq, err := b.replayer.clusterDepth(ctx, cluster)
 	if err != nil {
 		b.config.Logger.Debug("failed to read replay backlog depth",
 			"cluster", b.clusterName(cluster),
@@ -870,6 +874,7 @@ func (b *natsBackend) reportDepth(ctx context.Context, cluster types.ClusterID) 
 		return
 	}
 	b.config.Metrics.SetReplayQueueDepth(cluster, depth)
+	b.forgetDeadLettersBelow(firstSeq)
 }
 
 // redeliverySchedule builds the server-side redelivery delays for

@@ -325,10 +325,9 @@ func WithOnError(fn func(types.ReplayPayload, error, int)) WorkerOption {
 // worker counts just after it is reported once and offset in the next
 // interval. The memory worker ignores the option.
 //
-// The same poll releases the dead-letter budgets
-// ([RetryWhileRetained]) of the sequences the stream no longer holds,
-// so a payload the stream removed rather than this worker terminating it
-// does not keep its budget for the process's lifetime.
+// A NATS worker releases the dead-letter budgets ([RetryWhileRetained]) of the sequences the stream no longer holds
+// on each successful read of its queue depth, with or without this option,
+// and this poll releases them as well.
 //
 // Returns:
 //   - WorkerOption: Configuration option

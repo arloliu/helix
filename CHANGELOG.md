@@ -231,6 +231,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Until that fetch a consumer keeps its earlier limit.
   Every `RetryWhileRetained` worker built on a replayer causes that one write per consumer,
   a second worker on the same replayer included, and the schedule written is that of the worker built last.
+- **A NATS worker releases the dead-letter count of a message the stream no longer holds, without `WithEvictionWatch`.**
+  Under `RetryWhileRetained` the worker counts dead-letter verdicts per stream sequence.
+  A count was released when the worker sent the message's `Term` or replayed it,
+  and only under `WithEvictionWatch` when the stream's first sequence passed it,
+  so without the watch the count of a message another process settled, or the stream removed,
+  stayed for the life of the process.
+  Each successful read of a cluster's queue depth now releases every count below the stream's first sequence,
+  with or without the watch, from the reply that read already receives.
+  A count above the first sequence stays until the first sequence passes it.
+  A message the stream removes while the worker is executing it, by a purge, `MaxAge` or a limit, loses its count too:
+  the verdict on that delivery starts a new count,
+  so under a `WithMaxAttempts` above 1, a verdict that would have spent the budget NAKs the message instead of terminating it,
+  and no `OnDrop` call or drop count follows for it.
+  Under `WithEvictionWatch` that was already the case.
+  The counts are keyed by stream sequence only,
+  so stop every worker on a stream before deleting and creating it again or restoring it:
+  see [Recreating or restoring the replay stream](docs/replay-system.md#recreating-or-restoring-the-replay-stream).
 
 ## [1.12.0] — 2026-11-14
 

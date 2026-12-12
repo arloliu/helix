@@ -703,6 +703,28 @@ Under this policy the NATS worker keeps a dead-letter count per stream
 sequence in memory.
 A worker restart resets that count; the message is simply retried again.
 
+#### Recreating or restoring the replay stream
+
+The NATS worker keys each dead-letter count by the message's stream sequence and nothing else,
+and each worker keeps counts of its own.
+A count is released when the worker sends a `Term` for the message or replays it successfully,
+and on each successful read of a cluster's queue depth,
+which releases every count below the stream's first sequence, the oldest sequence the stream still holds.
+A count above the first sequence stays until the first sequence passes it;
+under `WithMaxAge(0)` nothing makes it pass, so counts can gather behind one message that is never settled.
+
+A stream that is deleted and created again, or restored from a snapshot, while a worker keeps running,
+uses sequences it has used before, and the worker cannot tell.
+A new message can then start from the count an old message left at the same sequence,
+and be given up after fewer dead-letter verdicts than `WithMaxAttempts`.
+A depth read answered by the old stream and applied after the new stream holds messages can release a live count,
+so that message gets more dead-letter verdicts than `WithMaxAttempts` before it is given up.
+Each occurrence is bounded by `WithMaxAttempts`, and the effect lasts as long as the worker does:
+a stopped worker cannot be started again, and a new worker starts with no counts.
+
+Stop every worker on the stream before its sequence history is replaced, and build new workers afterwards.
+Replacing the workers afterwards ends the effect, but does not bring back a message already given up.
+
 #### Example: dead-letter CQL syntax errors
 
 A malformed statement never becomes valid by being retried,

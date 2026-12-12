@@ -3,6 +3,7 @@ package replay
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,13 +112,22 @@ func TestNATSBackend_StopCancelsAParkedEvictionPoll(t *testing.T) {
 	}
 }
 
-// infoStream answers every poll with one canned stream state.
+// infoStream answers every poll with one canned stream state, or with err while it is set,
+// and counts the polls in calls.
+// A test changes info and err only between polls.
 type infoStream struct {
 	jetstream.Stream
-	info *jetstream.StreamInfo
+	info  *jetstream.StreamInfo
+	err   error
+	calls atomic.Int32
 }
 
 func (s *infoStream) Info(context.Context, ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
+	s.calls.Add(1)
+	if s.err != nil {
+		return nil, s.err
+	}
+
 	return s.info, nil
 }
 
