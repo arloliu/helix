@@ -115,6 +115,9 @@ if errors.As(err, &optionErr) {
   is still silently clamped or defaulted, never a panic and never an error —
   switching a legacy call to a checked one is the only way to start catching
   those values, not an automatic side effect of upgrading Helix.
+  One clamp is logged:
+  `replay.NewNATSWorker` warns once when its batch size is above the replayer's `WithMaxRequestBatch`,
+  which `NewNATSWorkerChecked` rejects.
 - **The two forms build identical values for valid input.**
   A checked
   constructor is not a stricter variant of the type; it is the same

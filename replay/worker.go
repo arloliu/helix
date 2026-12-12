@@ -215,11 +215,13 @@ func WithRetryDelay(d time.Duration) WorkerOption {
 
 // WithMaxRetryDelay sets the maximum retry delay.
 //
-// On a NATS worker under [RetryWhileRetained] it also caps the redelivery schedule the replayer writes to its consumers.
+// On a NATS worker under [RetryWhileRetained] it also caps the redelivery schedule, the BackOff setting,
+// that the replayer writes to its consumers.
 // Every process on the stream shares those consumers, and the schedule in force is the one written last,
 // so every such worker on a stream must set the same value.
 // Two workers built on one replayer do not each get a schedule: the replayer writes that of the worker built last.
 // A NATS worker logs an Error line when a consumer it has written holds another schedule.
+// That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
 func WithMaxRetryDelay(d time.Duration) WorkerOption {
 	return func(c *WorkerConfig) {
 		c.MaxRetryDelay = d
@@ -554,7 +556,7 @@ type workerBackend interface {
 
 // Start begins processing replay messages.
 //
-// Both backends run two goroutines, one per cluster,
+// Both backends replay each cluster on its own goroutine,
 // so a target that hangs holds up only its own cluster's payloads.
 // On the memory backend the two loops share the retry pool and the queue
 // capacity;
@@ -623,7 +625,7 @@ func (w *Worker) Start() error {
 // and neither does any other Stop or the owning client's Close.
 // To stop from a callback, hand the Stop to another goroutine and do not wait for it there.
 // [Worker.Start] from a callback is allowed:
-// once a stop has begun it returns the stopped error.
+// once a stop has begun it returns an error, and a stopped worker cannot be started again.
 func (w *Worker) Stop() {
 	w.lifecycle.Lock()
 	if done := w.stopDone; done != nil {

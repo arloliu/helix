@@ -13,6 +13,8 @@ package types
 // The gauges of one read are set by separate calls,
 // and a scrape already in progress can still export a series that was cleared after it began.
 // The read needs permission to request consumer info on the stream.
+// A read that fails is logged at Debug and clears the consumer's four gauges,
+// so an absent series does not mean a healthy consumer.
 //
 // Each gauge has a Set method and a Clear method.
 // Set carries what the worker's latest read produced.
@@ -53,27 +55,27 @@ type ReplayConsumerMetrics interface {
 	SetReplayConsumerAckPending(cluster ClusterID, priority PriorityLevel, pending int)
 
 	// ClearReplayConsumerAckPending removes the pending-count series for the consumer.
-	// It is a no-op for a series that is not exported.
+	// The worker can call it before any Set and more than once; it must not create the series.
 	ClearReplayConsumerAckPending(cluster ClusterID, priority PriorityLevel)
 
 	// SetReplayConsumerMaxAckPending sets the consumer's server-held MaxAckPending.
 	SetReplayConsumerMaxAckPending(cluster ClusterID, priority PriorityLevel, limit int)
 
 	// ClearReplayConsumerMaxAckPending removes the limit series for the consumer.
-	// It is a no-op for a series that is not exported.
+	// The worker can call it before any Set and more than once; it must not create the series.
 	ClearReplayConsumerMaxAckPending(cluster ClusterID, priority PriorityLevel)
 
 	// SetReplayConsumerUndelivered sets the consumer's count of messages it has not delivered yet.
 	SetReplayConsumerUndelivered(cluster ClusterID, priority PriorityLevel, undelivered int)
 
 	// ClearReplayConsumerUndelivered removes the undelivered-count series for the consumer.
-	// It is a no-op for a series that is not exported.
+	// The worker can call it before any Set and more than once; it must not create the series.
 	ClearReplayConsumerUndelivered(cluster ClusterID, priority PriorityLevel)
 
 	// SetReplayConsumerConfigMismatch sets the number of consumer settings that differ from this process's configuration.
 	SetReplayConsumerConfigMismatch(cluster ClusterID, priority PriorityLevel, fields int)
 
 	// ClearReplayConsumerConfigMismatch removes the mismatch series for the consumer.
-	// It is a no-op for a series that is not exported.
+	// The worker can call it before any Set and more than once; it must not create the series.
 	ClearReplayConsumerConfigMismatch(cluster ClusterID, priority PriorityLevel)
 }

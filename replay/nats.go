@@ -331,10 +331,13 @@ func WithPublishTimeout(d time.Duration) NATSReplayerOption {
 // This provides backpressure to prevent slow consumers from causing unbounded
 // memory growth on the NATS server. Once the limit is reached, message delivery
 // is suspended until acknowledgments are received.
+// A NATS worker logs a Warn line when it reads a consumer at this limit with messages waiting,
+// and reports the counts through [types.ReplayConsumerMetrics].
 //
 // Every process that shares the stream must set the same value.
 // The replayer writes the limit to consumers that all of them share, and the limit in force is the one written last.
 // A NATS worker logs an Error line when a consumer it has written holds another value.
+// That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
 //
 // Parameters:
 //   - n: Maximum pending acknowledgments (default: 1000)
@@ -360,6 +363,7 @@ func WithMaxAckPending(n int) NATSReplayerOption {
 // while each replayer caps its requests at its own value:
 // a replayer whose value is higher than the stored one has its larger requests refused.
 // A NATS worker logs an Error line when a consumer it has written holds another value.
+// That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
 //
 // Parameters:
 //   - n: Maximum batch size (default: 100)
@@ -396,6 +400,7 @@ func WithMaxRequestBatch(n int) NATSReplayerOption {
 // while each worker spaces its marks for its own value:
 // a worker whose value is three times the stored one or more renews its marks too late to keep what it holds.
 // A NATS worker logs an Error line when a consumer it has written holds another value.
+// That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
 //
 // Parameters:
 //   - d: Acknowledgment wait duration (default: 30 seconds)
@@ -428,6 +433,7 @@ func WithAckWait(d time.Duration) NATSReplayerOption {
 // and a process that writes a limit must not share a stream with RetryWhileRetained workers:
 // the server stops delivering a message at that limit, whatever the worker that holds it intends.
 // A NATS worker logs an Error line when a consumer it has written holds another limit.
+// That check only reports, in the log and through [types.ReplayConsumerMetrics]; it changes nothing on the server.
 //
 // Parameters:
 //   - n: Maximum delivery attempts (default: 5)
@@ -1522,8 +1528,8 @@ func (m *ReplayMessage) InProgress() error {
 // Term asks the server to stop delivering the message.
 //
 // Use this when you want to permanently stop processing a message,
-// regardless of remaining delivery attempts. This is called automatically
-// when MaxDeliver is reached and the message execution fails.
+// regardless of remaining delivery attempts.
+// A [Worker] sends it when it gives up on a message.
 //
 // It returns once the request is handed to the client's publish path, which may buffer it.
 // The server does not confirm it: a request that never arrives leaves the message in the stream,

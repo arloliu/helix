@@ -1821,7 +1821,7 @@ After an outage that failed fast, most of the backlog is waiting on backoff,
 so when the cluster returns, up to 100 retries can reach it at the same moment,
 alongside the first attempts still coming off its loop.
 
-The NATS worker runs one goroutine per cluster.
+The NATS worker replays each cluster on one goroutine.
 Each fetches a batch and executes its messages one after another,
 and retries come back as redeliveries through the same loop,
 so a cluster sees at most one replay attempt at a time from each worker process.
