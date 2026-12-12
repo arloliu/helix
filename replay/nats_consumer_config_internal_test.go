@@ -108,6 +108,52 @@ func TestNATSReplayer_BuildingARetainedWorkerRewritesEarlierConsumers(t *testing
 	}
 }
 
+// TestNATSReplayer_ManualDequeueAfterARetainedWorkerIsBuilt pins two things that hold for a manual Dequeue
+// on a replayer a RetryWhileRetained worker was built on after the dequeue consumer was created:
+// the consumer, created with the replayer's finite delivery limit, is written again at its next fetch,
+// with unlimited deliveries and the replayer's redelivery schedule,
+// and a message that fetch returns still carries the replayer's MaxDeliver.
+func TestNATSReplayer_ManualDequeueAfterARetainedWorkerIsBuilt(t *testing.T) {
+	js := startNATSForTest(t)
+	r := newTestReplayer(t, js, "DEQUEUE-REWRITE", "dequeue-rewrite", WithMaxDeliver(3))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	// One message of its own for each fetch, so that neither waits on an empty queue.
+	dequeue := func(i int) ReplayMessage {
+		require.NoError(t, r.Enqueue(ctx, numberedPayload(types.ClusterA, i)))
+		msgs, err := r.Dequeue(ctx, types.ClusterA, 1)
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+		require.NoError(t, msgs[0].Ack())
+
+		return msgs[0]
+	}
+	dequeueConsumer := func() *jetstream.ConsumerConfig {
+		consumer, err := js.Consumer(ctx, "DEQUEUE-REWRITE", "helix-worker-"+string(types.ClusterA))
+		require.NoError(t, err)
+		info, err := consumer.Info(ctx)
+		require.NoError(t, err)
+
+		return &info.Config
+	}
+
+	dequeue(1)
+	require.Equal(t, 3, dequeueConsumer().MaxDeliver, "the consumer as first created")
+
+	// Built and never started: its own consumers would overlap the dequeue consumer.
+	NewNATSWorker(r, succeed)
+	msg := dequeue(2)
+
+	rewritten := dequeueConsumer()
+	require.Equal(t, -1, rewritten.MaxDeliver)
+	r.mu.RLock()
+	schedule := slices.Clone(r.redeliveryBackoff)
+	r.mu.RUnlock()
+	require.NotEmpty(t, schedule)
+	require.Equal(t, schedule, rewritten.BackOff)
+	require.Equal(t, 3, msg.MaxDeliver, "the message carries the replayer's MaxDeliver, not the consumer's")
+}
+
 // TestNATSWorker_RetainedWorkerKeepsRetryingOnAConsumerCreatedEarlier pins the same thing end to end:
 // a consumer a manual dequeue created with a budget of one delivery does not stop a worker under the default retry policy,
 // built on the same replayer afterwards, from retrying a failing message.
