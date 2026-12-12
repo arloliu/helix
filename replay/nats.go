@@ -58,27 +58,33 @@ type NATSReplayerConfig struct {
 	SubjectPrefix string
 
 	// MaxAge is the maximum age of messages in the stream.
+	// With BindExistingStream it must be left at the default, and on success it holds the stream's own value.
 	// Default: 24 hours
 	MaxAge time.Duration
 
 	// MaxMsgs is the maximum number of messages in the stream.
+	// With BindExistingStream it must be left at the default, and on success it holds the stream's own value.
 	// Default: 1,000,000
 	MaxMsgs int64
 
 	// MaxBytes is the maximum total size of the stream in bytes.
+	// With BindExistingStream it must be left at the default, and on success it holds the stream's own value.
 	// Default: 1GB
 	MaxBytes int64
 
 	// DiscardPolicy controls what JetStream does when MaxMsgs or MaxBytes
 	// is reached. Default: DiscardOld, preserving write availability by
 	// retaining the newest replay window and evicting older messages.
+	// With BindExistingStream it must be left at the default, and on success it holds the stream's own value.
 	DiscardPolicy jetstream.DiscardPolicy
 
 	// DuplicateWindow is the stream's duplicate window; zero keeps the
 	// server default. Set via [WithDuplicateWindow].
+	// With BindExistingStream it must be left at the default, and on success it holds the stream's own value.
 	DuplicateWindow time.Duration
 
 	// Replicas is the number of stream replicas (for fault tolerance).
+	// With BindExistingStream it must be left at the default, and on success it holds the stream's own value.
 	// Default: 1 (use 3 for production clusters)
 	Replicas int
 
@@ -234,6 +240,8 @@ func WithSubjectPrefix(prefix string) NATSReplayerOption {
 
 // WithMaxAge sets the maximum age of messages in the stream.
 //
+// Refused together with [WithBindExistingStream] unless the value is the default.
+//
 // Parameters:
 //   - d: Maximum age duration
 //
@@ -247,6 +255,8 @@ func WithMaxAge(d time.Duration) NATSReplayerOption {
 
 // WithMaxMsgs sets the maximum number of messages in the stream.
 //
+// Refused together with [WithBindExistingStream] unless the value is the default.
+//
 // Parameters:
 //   - n: Maximum number of messages
 //
@@ -259,6 +269,8 @@ func WithMaxMsgs(n int64) NATSReplayerOption {
 }
 
 // WithMaxBytes sets the maximum total size of the stream.
+//
+// Refused together with [WithBindExistingStream] unless the value is the default.
 //
 // Parameters:
 //   - n: Maximum bytes
@@ -280,6 +292,8 @@ func WithMaxBytes(n int64) NATSReplayerOption {
 // timeout. A non-idempotent payload carries no id and is not safe to
 // retry.
 //
+// Refused together with [WithBindExistingStream] unless the value is the default.
+//
 // Parameters:
 //   - d: The duplicate window; zero keeps the server default of two minutes
 //
@@ -298,6 +312,8 @@ func WithDuplicateWindow(d time.Duration) NATSReplayerOption {
 // Use [jetstream.DiscardNew] when preserving already-admitted replay work is
 // more important than keeping enqueue calls successful during a prolonged outage.
 //
+// Refused together with [WithBindExistingStream] unless the value is the default.
+//
 // Parameters:
 //   - policy: JetStream discard policy for MaxMsgs/MaxBytes pressure
 //
@@ -315,6 +331,8 @@ func WithDiscardPolicy(policy jetstream.DiscardPolicy) NATSReplayerOption {
 // when MaxMsgs or MaxBytes is reached, and new Enqueue calls fail instead of
 // evicting older replay work.
 //
+// Refused together with [WithBindExistingStream] unless the value is the default.
+//
 // Returns:
 //   - NATSReplayerOption: Configuration option
 func WithRejectNewOnLimit() NATSReplayerOption {
@@ -322,6 +340,8 @@ func WithRejectNewOnLimit() NATSReplayerOption {
 }
 
 // WithReplicas sets the number of stream replicas.
+//
+// Refused together with [WithBindExistingStream] unless the value is the default.
 //
 // Parameters:
 //   - n: Number of replicas (1 for dev, 3 for production)
@@ -531,7 +551,11 @@ func WithBindExistingStream() NATSReplayerOption {
 
 // NewNATSReplayer creates a new NATS JetStream replayer.
 //
-// This function creates or updates a JetStream stream for storing replay messages.
+// By default it creates or updates the JetStream stream that stores the replay messages,
+// writing the stream's subjects and limits from the options.
+// With [WithBindExistingStream] it looks up a stream an administrator has created instead,
+// checks it, and never creates, updates or deletes it.
+// Every request runs under one 10-second deadline.
 // The caller is responsible for creating the JetStream context from their NATS connection.
 //
 // Parameters:
@@ -540,7 +564,12 @@ func WithBindExistingStream() NATSReplayerOption {
 //
 // Returns:
 //   - *NATSReplayer: A new NATS replayer
-//   - error: Error if stream creation fails
+//   - error: an error for a nil js;
+//     joined [types.OptionError] values for invalid options, before any request is sent;
+//     otherwise, by default, an error if the stream cannot be created or updated;
+//     with [WithBindExistingStream], an error wrapping [jetstream.ErrStreamNotFound] for a missing stream,
+//     an error for a stream whose information cannot be read, which is what a denied permission and an unreachable server both return,
+//     and an error listing every condition the stream fails
 //
 // Example:
 //
@@ -602,7 +631,8 @@ func NewNATSReplayer(js jetstream.JetStream, opts ...NATSReplayerOption) (*NATSR
 // bindNATSStream looks up the stream an administrator created and checks that it can serve as the replay queue.
 // The lookup is its only request, so it never creates, updates or deletes the stream.
 // On success it copies the stream's six settings into config,
-// as the server reports them: -1 for no limit, two minutes for a duplicate window left at zero.
+// as the server reports them: -1 for no limit,
+// and for a duplicate window left at zero the one the server chose, two minutes unless MaxAge or the account's limit is shorter.
 func bindNATSStream(ctx context.Context, js jetstream.JetStream, config *NATSReplayerConfig) (jetstream.Stream, error) {
 	stream, err := js.Stream(ctx, config.StreamName)
 	if errors.Is(err, jetstream.ErrStreamNotFound) {
@@ -1815,6 +1845,13 @@ func (n *NATSReplayer) StreamName() string {
 }
 
 // Config returns a copy of the effective replayer configuration.
+//
+// For a replayer built with [WithBindExistingStream],
+// MaxAge, MaxMsgs, MaxBytes, Replicas, DiscardPolicy and DuplicateWindow are the stream's own values,
+// as the server reported them when the replayer was built:
+// -1 for no message or byte limit,
+// and for a duplicate window left at zero the one the server chose, two minutes unless MaxAge or the account's limit is shorter.
+// They are read once and do not follow later changes to the stream.
 //
 // Returns:
 //   - NATSReplayerConfig: The configuration after defaults and options
