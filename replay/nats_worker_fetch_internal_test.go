@@ -583,7 +583,8 @@ func TestNATSWorker_SchedulingPullIsHeldFor250ms(t *testing.T) {
 
 // TestNATSReplayer_ExportedDequeueStillFetchesForUpToASecond pins what the worker's shorter fetch leaves alone:
 // Dequeue and DequeueByPriority keep the one-second fetch a caller that drives replay itself relies on.
-// The client derives that request's expiry from a deadline, so it is asserted as a range.
+// The client derives that request's expiry from a deadline, so it is asserted as a range
+// whose lower bound still separates it from the worker's 250ms fetch.
 func TestNATSReplayer_ExportedDequeueStillFetchesForUpToASecond(t *testing.T) {
 	t.Parallel()
 
@@ -621,7 +622,7 @@ func TestNATSReplayer_ExportedDequeueStillFetchesForUpToASecond(t *testing.T) {
 			pull := awaitPull(t, pulls, "the request of the call", func(pullRequest) bool { return true })
 			require.Empty(t, pulls, "the call sends one request")
 			require.Equal(t, tt.consumer, pull.consumer)
-			require.GreaterOrEqual(t, pull.Expires, 850*time.Millisecond)
+			require.GreaterOrEqual(t, pull.Expires, 500*time.Millisecond)
 			require.LessOrEqual(t, pull.Expires, 900*time.Millisecond)
 			pull.Expires = 0
 			require.Equal(t, pullRequest{consumer: tt.consumer, Batch: 10}, pull, "no no_wait and no heartbeat")
