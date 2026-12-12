@@ -1102,12 +1102,16 @@ func NewNATSWorker(replayer *NATSReplayer, execute ExecuteFunc, opts ...WorkerOp
 		notBuilt = errNATSReplayerNotInitialized
 	}
 
-	return newNATSWorkerWithConfig(config, replayer, execute,
-		joinValidationErrors(
-			validateWorkerInputs(replayer != nil, execute),
-			notBuilt,
-			validateNATSRetryBudget(config.RetryPolicy, replayer),
-		))
+	startupErr := joinValidationErrors(
+		validateWorkerInputs(replayer != nil, execute),
+		notBuilt,
+		validateNATSRetryBudget(config.RetryPolicy, replayer),
+	)
+	if startupErr == nil {
+		startupErr = replayer.claimRetryPolicy(config.RetryPolicy)
+	}
+
+	return newNATSWorkerWithConfig(config, replayer, execute, startupErr)
 }
 
 // NewNATSWorkerChecked creates a worker that processes messages from a
@@ -1139,6 +1143,9 @@ func NewNATSWorkerChecked(replayer *NATSReplayer, execute ExecuteFunc, opts ...W
 	)
 	if validationErr != nil {
 		return nil, validationErr
+	}
+	if err := replayer.claimRetryPolicy(config.RetryPolicy); err != nil {
+		return nil, err
 	}
 	finalizeWorkerConfig(&config)
 
