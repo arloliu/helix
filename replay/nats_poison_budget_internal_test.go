@@ -187,14 +187,14 @@ func TestNATSReplayer_ClusterDepthReadCarriesTheStreamsFirstSequence(t *testing.
 	require.Equal(t, uint64(1), meta.Sequence.Stream)
 	require.NoError(t, first.DoubleAck(ctx))
 
-	depthA, firstA, err := r.clusterDepth(ctx, types.ClusterA)
+	depthA, infoA, err := r.clusterDepth(ctx, types.ClusterA)
 	require.NoError(t, err)
-	depthB, firstB, err := r.clusterDepth(ctx, types.ClusterB)
+	depthB, infoB, err := r.clusterDepth(ctx, types.ClusterB)
 	require.NoError(t, err)
 	require.Equal(t, 2, depthA, "cluster A holds sequences 3 and 4")
 	require.Equal(t, 1, depthB, "cluster B holds sequence 2")
-	require.Equal(t, uint64(2), firstA, "the first sequence of the stream, held by cluster B")
-	require.Equal(t, uint64(2), firstB)
+	require.Equal(t, uint64(2), infoA.State.FirstSeq, "the first sequence of the stream, held by cluster B")
+	require.Equal(t, uint64(2), infoB.State.FirstSeq)
 }
 
 // A count survives a stream that is deleted and created again under a running worker.
