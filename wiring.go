@@ -799,6 +799,8 @@ func (c *CQLClient) DefaultExecuteFunc() replay.ExecuteFunc {
 // stream default that silently narrows the replay recovery window: a single
 // replica on file storage, or evicting the oldest unreplayed messages when
 // the stream is full.
+// For a replayer bound to an existing stream the conditions read the stream's own settings,
+// which only its administrator can change, so those warnings name no option and assume no storage type.
 func warnReplayStreamDefaults(logger types.Logger, component string, replayer Replayer) {
 	nr, ok := replayer.(*replay.NATSReplayer)
 	if !ok {
@@ -806,17 +808,29 @@ func warnReplayStreamDefaults(logger types.Logger, component string, replayer Re
 	}
 	cfg := nr.Config()
 	if cfg.Replicas == 1 {
-		logger.Warn("replay stream has a single replica on file storage; losing that node's disk loses the whole replay backlog",
+		msg := "replay stream has a single replica on file storage; losing that node's disk loses the whole replay backlog"
+		fix := "replay.WithReplicas(3)"
+		if cfg.BindExistingStream {
+			msg = "replay stream has a single replica; losing that node loses the whole replay backlog"
+			fix = "the stream's administrator raises its replicas"
+		}
+		logger.Warn(msg,
 			"component", component,
 			"stream", cfg.StreamName,
-			"fix", "replay.WithReplicas(3)",
+			"fix", fix,
 		)
 	}
 	if cfg.DiscardPolicy == jetstream.DiscardOld {
-		logger.Warn("replay stream evicts the oldest unreplayed messages when MaxMsgs or MaxBytes is reached",
+		msg := "replay stream evicts the oldest unreplayed messages when MaxMsgs or MaxBytes is reached"
+		fix := "replay.WithRejectNewOnLimit()"
+		if cfg.BindExistingStream {
+			msg = "replay stream evicts the oldest unreplayed messages when its message or byte limit is reached"
+			fix = "the stream's administrator sets its discard policy to new"
+		}
+		logger.Warn(msg,
 			"component", component,
 			"stream", cfg.StreamName,
-			"fix", "replay.WithRejectNewOnLimit()",
+			"fix", fix,
 		)
 	}
 }
