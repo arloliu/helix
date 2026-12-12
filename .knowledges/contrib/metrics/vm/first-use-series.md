@@ -6,7 +6,7 @@ tags: [metrics, victoriametrics, collector, gauge, first-use, unregister, replay
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: contrib/metrics/vm/vm.go, digest: sha256:245465227a6f6c2f, revision: 2075478}
+  - {resource: contrib/metrics/vm/vm.go, digest: sha256:9071b5adec8e0d35, revision: 2075478}
 ---
 
 # What it does

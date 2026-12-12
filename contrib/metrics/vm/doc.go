@@ -94,7 +94,7 @@
 //     timestamp; 0 when nothing is pending
 //   - {prefix}_replay_worker_dropped_total{cluster,reason} - Counter of
 //     the drops a worker reports, by reason (max_attempts,
-//     retry_pool_saturated, shutdown, dead_letter, retry_window_expired);
+//     retry_pool_saturated, shutdown, dead_letter, retry_window_expired, requeue_failed);
 //     unlike replay_dropped_total it never counts enqueue failures
 //
 // Replay stream (optional types.ReplayStreamMetrics, NATS worker only):

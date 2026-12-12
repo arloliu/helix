@@ -12,8 +12,8 @@ const (
 	// queued behind running retries.
 	ReplayDropRetryPoolSaturated = "retry_pool_saturated"
 
-	// ReplayDropShutdown: the worker stopped while the payload was still
-	// queued or waiting to retry.
+	// ReplayDropShutdown: the memory worker stopped
+	// while the payload was still queued, waiting to retry, or being attempted.
 	ReplayDropShutdown = "shutdown"
 
 	// ReplayDropDeadLetter: the payload was classified as unprocessable often

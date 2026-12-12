@@ -437,7 +437,7 @@ type ReplayWorker interface {
 	// Start begins processing replay messages in background goroutines.
 	//
 	// Returns:
-	//   - error: ErrWorkerAlreadyRunning if already started
+	//   - error: If the worker is already started
 	Start() error
 
 	// Stop gracefully stops the worker and waits for pending work to complete.
