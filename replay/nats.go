@@ -186,7 +186,7 @@ type NATSReplayer struct {
 	// which keeps Close from dropping the cache between the creation's closed check and its insert.
 	mu sync.RWMutex
 	// infoMu serializes stream.Info, which writes the handle's cached info.
-	infoMu sync.Mutex
+	infoMu streamInfoLock
 
 	// corrupt is the worker's observer of messages terminated at decode,
 	// installed when a worker is built without a validation error; the last such worker wins.
@@ -211,6 +211,13 @@ type NATSReplayer struct {
 
 // NATSReplayerOption configures a NATSReplayer.
 type NATSReplayerOption func(*NATSReplayerConfig)
+
+// streamInfoLock is a mutex whose wait ends with the waiter's context.
+// Its zero value is unlocked, so a replayer built as a struct literal needs no setup.
+type streamInfoLock struct {
+	once sync.Once
+	held chan struct{} // holds one value while the lock is held
+}
 
 // WithStreamName sets the JetStream stream name.
 //
@@ -1750,18 +1757,58 @@ func (n *NATSReplayer) Pending(ctx context.Context) (int, error) {
 
 // streamInfo fetches the stream's state under infoMu, because the handle
 // writes its cached info without locking.
+// A caller that has to wait for another call's read stops waiting when ctx ends,
+// so a worker's depth read and eviction poll, whose context Stop cancels, do not hold Stop behind a manual Pending.
 func (n *NATSReplayer) streamInfo(ctx context.Context, opts ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
 	if n.stream == nil {
 		return nil, errNATSReplayerNotInitialized
 	}
-	n.infoMu.Lock()
-	defer n.infoMu.Unlock()
+	if err := n.infoMu.lock(ctx); err != nil {
+		return nil, fmt.Errorf("helix: failed to get stream info: %w", err)
+	}
+	defer n.infoMu.unlock()
 	info, err := n.stream.Info(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("helix: failed to get stream info: %w", err)
 	}
 
 	return info, nil
+}
+
+// lock takes the lock, waiting until it is free or ctx ends.
+// A free lock is taken whatever the state of ctx,
+// so a caller whose context has ended still reads through the client and gets the client's error, as with a plain mutex.
+// A caller that had to wait does not keep the lock if ctx has ended by the time it gets it.
+//
+// Returns:
+//   - error: ctx.Err() when ctx ended while the caller waited for another caller to release the lock;
+//     the lock is then not held
+func (l *streamInfoLock) lock(ctx context.Context) error {
+	l.once.Do(func() { l.held = make(chan struct{}, 1) })
+	// Try first: a select over both cases below picks at random when the lock is free and ctx has ended.
+	select {
+	case l.held <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case l.held <- struct{}{}:
+		// The send can win while ctx.Done is ready too, when the lock frees as ctx ends.
+		if err := ctx.Err(); err != nil {
+			<-l.held
+
+			return err
+		}
+
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// unlock releases a lock that lock returned nil for.
+func (l *streamInfoLock) unlock() {
+	<-l.held
 }
 
 // msgsToInt converts a JetStream stream's uint64 message count to a
