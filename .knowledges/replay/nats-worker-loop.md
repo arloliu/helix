@@ -4,11 +4,11 @@ title: NATS worker loop
 description: How a NATS worker's cluster goroutine asks the server for messages, how long each pull request is held and what ends it, where its size is decided, what keeps a fetched batch from being redelivered while the worker holds it, what runs beside the fetch loop and on which schedule, and how the loop sees Stop.
 tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lease, in-progress, ack-wait, housekeeping, depth-gauge, consumer-check, stop]
 status: draft
-generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:8757e09e35dc3f17, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:2cb69618468e8649, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:75ac0ed8cdc6f557, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:90eed25e9a441e9d, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:8750a05a58b8bc72, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:580705c98c5ef79f, revision: 2075478}
   - {resource: replay/validation.go, digest: sha256:0dceffa4ce6be338, revision: 2075478}
 ---
 
@@ -136,7 +136,9 @@ Before each pass it checks the stop channel and the context,
 so a tick that was already waiting when `Stop` arrived starts nothing.
 A pass is a list of steps, each read under its own deadline.
 It has two.
-`reportDepth` runs on every pass, under five seconds, and sets the queue depth gauge when the read succeeds.
+`reportDepth` runs on every pass, under five seconds, and sets the queue depth gauge when the read succeeds;
+the same read then releases the dead-letter counts below the stream's first sequence
+([NATS poison budget](/replay/nats-poison-budget.md)).
 `checkConsumers` runs on the pass at start and then on the first pass that finds `consumerCheckInterval` elapsed on the clock
 since the check before it began;
 it reads the cluster's two consumers, each under five seconds, reports what it read to the consumer gauges,
@@ -183,7 +185,7 @@ The last delivery is terminated, which is what frees its place in the consumer's
 - A fetch that was sent is read to its end; nothing the client received is dropped because the worker is stopping.
 - `errSuspectedFetchStall` is returned only for the worker's form, and only when nothing at all was delivered.
 - The exported `Dequeue` and `DequeueByPriority` keep the one-second form; only `pull` passes a wait.
-- The depth gauge is set only by a read that succeeds.
+- The depth gauge is set, and dead-letter counts are released, only by a read that succeeds.
 - A fetch that fails after the stop channel has closed is not logged as a dequeue failure.
 - No pull request leaves `fetchReplayMessages` asking for more than a positive local `MaxRequestBatch`.
 - The cap is applied in `fetchReplayMessages` only; no constructor clamps `BatchSize`.

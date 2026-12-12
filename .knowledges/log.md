@@ -134,3 +134,12 @@
   which series the VictoriaMetrics collector registers at a recorder's first call,
   how a replay consumer gauge is registered together with its value so no scrape exports it at zero first,
   and that those four are the only series the collector removes.
+* **Creation**: [NATS poison budget](/replay/nats-poison-budget.md) records the per-sequence dead-letter count of a NATS worker:
+  one map per worker shared by both cluster goroutines and the eviction watch,
+  released on a sent `Term`, on a successful replay, and below the stream's first sequence on each successful depth read of either cluster,
+  and what that release does to a delivery still held.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) adds that the depth step of the housekeeping pass also releases dead-letter counts.
+  [NATS consumers](/replay/nats-consumers.md), [Cluster gate](/replay/cluster-gate.md), [Replay argument encoding](/replay/argument-encoding.md)
+  and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the digests of
+  `replay/nats.go`, `replay/nats_worker.go` and `replay/worker.go` only;
+  the edit is the release on the depth read and its Godoc, which those entries do not describe.
