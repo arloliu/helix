@@ -650,10 +650,19 @@ func (w *Worker) MetricsConfigured() bool {
 	return w.config.metricsExplicit
 }
 
-// SetMetrics replaces the worker's metrics collector. No-op once
-// [Worker.MetricsConfigured] returns true (the caller's explicit choice
-// wins) or if m is nil. Successful injection marks the configuration
-// as explicit so subsequent SetMetrics calls are no-ops.
+// SetMetrics replaces the worker's metrics collector,
+// for the base replay series and for every optional replay interface the collector implements.
+//
+// It is a call to make before [Worker.Start], and never concurrently with it:
+// a started worker reads its collector without a lock.
+// On a worker that has been started, whether it is still running or has been stopped,
+// SetMetrics changes nothing and logs nothing.
+// That check covers a call made after Start has returned;
+// it does not synchronize with a Start in progress.
+//
+// SetMetrics also changes nothing once [Worker.MetricsConfigured] returns true
+// (the caller's explicit choice wins) or if m is nil.
+// A successful injection marks the configuration as explicit, so later calls change nothing.
 //
 // Intended for parent callers like helix.CQLClient that want to ensure
 // client and worker metrics are unified without overwriting a deliberate
@@ -662,6 +671,9 @@ func (w *Worker) MetricsConfigured() bool {
 // Parameters:
 //   - m: The metrics collector to use
 func (w *Worker) SetMetrics(m types.MetricsCollector) {
+	if w.running.Load() || w.stopped.Load() {
+		return
+	}
 	if w.config.metricsExplicit {
 		return
 	}
@@ -688,7 +700,11 @@ func (w *Worker) BackendType() string {
 // resolveOptionalMetrics narrows Metrics to the optional backlog and
 // stream interfaces once so the workers can report without a type
 // assertion per payload.
+// It clears what an earlier call resolved first:
+// each accessor returns its resolved value before it looks at Metrics,
+// so a collector set since then would otherwise never be asked.
 func (c *WorkerConfig) resolveOptionalMetrics() {
+	c.backlog, c.stream = nil, nil
 	c.backlog = c.backlogMetrics()
 	c.stream = c.streamMetrics()
 }

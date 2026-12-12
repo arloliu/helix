@@ -102,6 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where it asked for redelivery at once.
   The delay is a floor: the retry runs when a later fetch has delivered the message.
   A failing message keeps its place in the consumer's `MaxAckPending` through those delays as well as through its attempts.
+- **`replay.Worker.SetMetrics` changes nothing on a worker that has been started.**
+  It is a call to make before `Start`, which is when `NewCQLClient` makes it.
+  On a worker that is running or has been stopped it returns without replacing the collector and logs nothing,
+  where it replaced the collector under the worker's goroutines, a data race.
 
 ### Fixed
 
@@ -162,6 +166,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The time before the hand-over is not covered:
   the rest of the fetch, the decoding of the batch and any `WithOnCorruptMessage` callback it causes.
   `AckWait` must still be longer than that, and every process that shares a stream must set the same `WithAckWait`.
+- **A replay worker that takes the client's collector reports the optional replay series to it.**
+  `NewCQLClient` hands its `WithMetrics` collector to a worker it was given through `WithReplayWorker`,
+  when that worker was built without `WithWorkerMetrics`.
+  Such a worker sent that collector the base replay series only:
+  the calls of `types.ReplayBacklogMetrics` and `types.ReplayStreamMetrics` went to a no-op,
+  with no error and no log line.
+  On `contrib/metrics/vm` that left `{prefix}_replay_oldest_age_seconds` exported at a constant 0,
+  and left `{prefix}_replay_worker_dropped_total` and the NATS worker's `{prefix}_replay_corrupt_total`,
+  `{prefix}_replay_term_failed_total` and `{prefix}_replay_evicted_total` absent.
+  The age gauge now carries the age, and each counter appears the first time it is counted,
+  so an alert on the age gauge that never fired on this wiring can start to fire, which is the alert working.
+  A worker built with `WithWorkerMetrics`, and the worker `WithAutoMemoryWorker` builds, were not affected.
 
 ## [1.12.0] — 2026-11-14
 
