@@ -172,3 +172,6 @@
   [NATS worker loop](/replay/nats-worker-loop.md) refreshes the `replay/validation.go` digest
   and [Not-found folding](/root/not-found-folding.md) that of `types/types.go`;
   those entries do not describe the batch limit.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) records that the depth read is the only reset of the oldest-age gauge,
+  at a depth of zero, where the fetch loop reset it on every empty fetch and gated pass;
+  the gauge now has two writers, and it holds its last value while nothing is taken.

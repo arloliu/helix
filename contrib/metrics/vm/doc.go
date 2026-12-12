@@ -91,7 +91,8 @@
 // Replay backlog (optional types.ReplayBacklogMetrics):
 //   - {prefix}_replay_oldest_age_seconds{cluster} - Gauge of the age of the
 //     payload most recently taken for execution, measured from its write
-//     timestamp; 0 when nothing is pending
+//     timestamp; held between takes and 0 once the cluster's backlog is empty
+//     (see types.ReplayBacklogMetrics)
 //   - {prefix}_replay_worker_dropped_total{cluster,reason} - Counter of
 //     the drops a worker reports, by reason (max_attempts,
 //     retry_pool_saturated, shutdown, dead_letter, retry_window_expired, requeue_failed);

@@ -6,7 +6,7 @@ tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lea
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:bf48408a79a45d07, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:adc143cbcd1024a8, revision: 2075478}
   - {resource: replay/nats.go, digest: sha256:2021416b81f1b9be, revision: 2075478}
   - {resource: replay/worker.go, digest: sha256:d265056b87723f61, revision: 2075478}
   - {resource: replay/validation.go, digest: sha256:daa1029e1cdce1f1, revision: 2075478}
@@ -137,7 +137,9 @@ so a tick that was already waiting when `Stop` arrived starts nothing.
 A pass is a list of steps, each read under its own deadline.
 It has two.
 `reportDepth` runs on every pass, under five seconds, and sets the queue depth gauge when the read succeeds;
-the same read then releases the dead-letter counts below the stream's first sequence
+a depth of zero also resets the cluster's oldest-age gauge, which nothing else resets:
+the fetch loop sets that gauge when it takes a message and leaves it alone on an empty fetch and on a gated pass.
+The same read then releases the dead-letter counts below the stream's first sequence
 ([NATS poison budget](/replay/nats-poison-budget.md)).
 `checkConsumers` runs on the pass at start and then on the first pass that finds `consumerCheckInterval` elapsed on the clock
 since the check before it began;
@@ -186,7 +188,7 @@ The last delivery is terminated, which is what frees its place in the consumer's
 - A fetch that was sent is read to its end; nothing the client received is dropped because the worker is stopping.
 - `errSuspectedFetchStall` is returned only for the worker's form, and only when nothing at all was delivered.
 - The exported `Dequeue` and `DequeueByPriority` keep the one-second form; only `pull` passes a wait.
-- The depth gauge is set, and dead-letter counts are released, only by a read that succeeds.
+- The depth gauge is set, the age gauge is reset, and dead-letter counts are released, only by a read that succeeds.
 - A fetch that fails after the stop channel has closed is not logged as a dequeue failure.
 - No pull request leaves `fetchReplayMessages` asking for more than a positive local `MaxRequestBatch`.
 - The cap is applied in `fetchReplayMessages` only; no constructor clamps `BatchSize`.
@@ -232,6 +234,10 @@ The last delivery is terminated, which is what frees its place in the consumer's
   so the gauge is then older than a second.
 - A failed read logs "failed to read replay backlog depth" at Debug and leaves the gauge at its last value;
   the read at start is an attempt, not a guaranteed first value.
+- The age gauge has two writers, the fetch loop and the housekeeping loop of the same cluster.
+  A zero from a depth read can land after the age of a message published and taken since the reply was built;
+  the gauge then reads 0 with a backlog until that message, or the next one, is taken again.
+- While nothing is taken, a gated cluster or messages all waiting for redelivery, the age gauge keeps its last value and does not advance.
 
 # Where to look
 
