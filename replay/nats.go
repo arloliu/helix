@@ -734,7 +734,10 @@ func (n *NATSReplayer) DequeueByPriority(ctx context.Context, cluster types.Clus
 
 // checkDequeue is the check the exported dequeue methods make before they create a consumer:
 // closed first, then a replayer NewNATSReplayer did not build, then the batch size.
-// The worker's fetch does not make it; its constructors refuse such a replayer and batch size instead.
+// The worker's fetch does not make it.
+// Both worker constructors refuse such a replayer instead;
+// NewNATSWorkerChecked rejects a batch size below 1,
+// and NewNATSWorker replaces it with the default.
 func (n *NATSReplayer) checkDequeue(batchSize int) error {
 	if n.closed.Load() {
 		return types.ErrSessionClosed

@@ -149,6 +149,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is a call to make before `Start`, which is when `NewCQLClient` makes it.
   On a worker that is running or has been stopped it returns without replacing the collector and logs nothing,
   where it replaced the collector under the worker's goroutines, a data race.
+- **`replay.Worker.SetClusterNames` changes nothing on a worker that has been started.**
+  It is a call to make before `Start`, which is when `NewCQLClient` makes it.
+  On a worker that is running or has been stopped it returns without changing the names,
+  where it wrote them under the worker's goroutines, a data race.
 - **The NATS worker's log line for a message that does not decode reads `corrupt replay message could not be decoded`,**
   where it read `corrupt replay message terminated`.
   The level (`Error`) and the attributes are unchanged.
@@ -165,6 +169,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The same three counts are exported as `{prefix}_replay_consumer_ack_pending`, `{prefix}_replay_consumer_max_ack_pending`
   and `{prefix}_replay_consumer_undelivered`.
   See [Failing messages and the consumer's pending limit](docs/replay-system.md#failing-messages-and-the-consumers-pending-limit).
+- **`NATSReplayer.Dequeue` and `DequeueByPriority` refuse a batch size below 1**
+  with `helix: dequeue batch size must be at least 1`, before any consumer is created.
+  For a batch of 0 that error is Helix's own and no longer wraps the NATS client's error,
+  which came only after the consumer had been created on the server and cached,
+  and left one client subscription behind per call;
+  a batch of -1 panicked in the client.
 
 ### Fixed
 
@@ -272,6 +282,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The counts are keyed by stream sequence only,
   so stop every worker on a stream before deleting and creating it again or restoring it:
   see [Recreating or restoring the replay stream](docs/replay-system.md#recreating-or-restoring-the-replay-stream).
+- **A `NATSReplayer` that `NewNATSReplayer` did not build returns errors where it panicked.**
+  `Enqueue`, `Dequeue` and `DequeueByPriority` on such a replayer, the zero value included,
+  return `helix: NATS replayer not initialized, use NewNATSReplayer`, as `Pending` and `PendingByCluster` already did;
+  a closed one still returns `ErrSessionClosed`.
+  `NewNATSWorkerChecked` refuses it with an option error on `replayer`,
+  and `NewNATSWorker` keeps the not-initialized error for `Start`.
+  A worker built on it started and then panicked on its own goroutine, which ended the process.
+- **A `replay.NewNATSWorker` that keeps an error for `Start` leaves the replayer as it was.**
+  With a nil execute function, for example, it installed its corrupt-message observer on the replayer,
+  and under `RetryWhileRetained` its redelivery schedule, which also dropped the replayer's cached consumers,
+  although `Start` would refuse the worker.
 
 ### Documentation
 

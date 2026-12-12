@@ -200,6 +200,11 @@ ClusterWriteTimeout` rather than `MaxAttempts x ExecuteTimeout`.
     because the server refuses a pull that asks for more.
     `NewNATSWorkerChecked` rejects a larger batch size.
     `NewNATSWorker` logs one warning when the worker is built, and each fetch asks for the limit instead.
+- Both NATS worker constructors refuse a replayer that `NewNATSReplayer` did not build, the zero value included:
+    `NewNATSWorkerChecked` with an option error on `replayer`,
+    `NewNATSWorker` with the error `Start` returns.
+- A `NewNATSWorker` that keeps an error for `Start` leaves the replayer as it was:
+    it installs no corrupt-message observer and no redelivery schedule, and keeps the cached consumers.
 
 The memory worker runs one dequeue loop per cluster
 and dispatches retry attempts to a bounded goroutine pool (default 100) shared by both,

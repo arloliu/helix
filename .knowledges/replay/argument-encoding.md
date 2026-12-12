@@ -6,8 +6,8 @@ tags: [replay, encoding, msgp, admission, nil-pointer]
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-11T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:2021416b81f1b9be, revision: 2075478}
-  - {resource: replay/validation.go, digest: sha256:daa1029e1cdce1f1, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:41ec7ff618bdbff5, revision: 2075478}
+  - {resource: replay/validation.go, digest: sha256:c2a3d39c03779e34, revision: 2075478}
   - {resource: replay/nats_message.go, digest: sha256:a9312062783e2571, revision: 9416532}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
 ---
