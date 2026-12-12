@@ -1232,6 +1232,13 @@ Collectors implementing `types.ReplayBacklogMetrics` also receive
 `{prefix}_replay_oldest_age_seconds{cluster}`, the age of the payload most
 recently taken for execution measured from its write timestamp, and the
 per-reason drop counter described above.
+The age gauge is reset to 0 only when the worker finds the cluster's backlog empty;
+the NATS worker learns that from the same read of the stream that sets the depth gauge.
+Between takes the gauge keeps its last value and does not advance:
+while a cluster's gate is closed, or while a failing message waits for redelivery,
+it reads the age the last taken message had when it was taken.
+An alert on the age alone therefore lags a backlog that is gated, so pair it with `{prefix}_replay_queue_depth`.
+A NATS worker that cannot read the stream state leaves the age gauge where it was.
 
 Collectors implementing `types.ReplayConsumerMetrics` also receive four gauges from the NATS worker,
 one series per cluster and priority (`high`, `low`):

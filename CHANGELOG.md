@@ -137,6 +137,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where it asked for redelivery at once.
   The delay is a floor: the retry runs when a later fetch has delivered the message.
   A failing message keeps its place in the consumer's `MaxAckPending` through those delays as well as through its attempts.
+- **The NATS worker resets `{prefix}_replay_oldest_age_seconds` only when the cluster's backlog is empty.**
+  It reset the gauge after every fetch that returned nothing and on every pass with the cluster's gate closed,
+  so the gauge read 0 while a failing message waited for redelivery and throughout a gate hold.
+  It now keeps the age of the last message taken until a read of the stream counts no message for the cluster,
+  as the memory worker does.
+  An alert on the age that never fired during an outage can start to fire.
+  The gauge does not advance while nothing is taken,
+  and a worker that cannot read the stream state never resets it.
 - **`replay.Worker.SetMetrics` changes nothing on a worker that has been started.**
   It is a call to make before `Start`, which is when `NewCQLClient` makes it.
   On a worker that is running or has been stopped it returns without replacing the collector and logs nothing,

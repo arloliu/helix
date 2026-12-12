@@ -46,7 +46,14 @@ const (
 //     for execution, computed from the payload's client timestamp.
 //     Payloads leave the queue oldest first, so this approximates the age of
 //     the backlog head.
-//     Reset to 0 when the worker finds the queue empty.
+//     Reset to 0 when the worker finds the cluster's backlog empty:
+//     the memory worker when its queue holds nothing for the cluster,
+//     the NATS worker when its periodic read of the stream counts no message for the cluster.
+//     Between takes the gauge keeps its last value and does not advance:
+//     while a cluster's gate is closed, or while every message waits for redelivery,
+//     it reads the age the last taken message had when it was taken.
+//     A NATS worker whose read of the stream fails leaves the gauge where it was.
+//     Read it together with the queue depth gauge.
 //   - IncReplayWorkerDropped: incremented for each drop the worker reports,
 //     labelled with one of the ReplayDrop reason constants.
 //     It counts reports: the NATS worker can report one message more than once,

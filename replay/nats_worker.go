@@ -275,7 +275,6 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 
 		if !b.config.allows(cluster) {
 			// Leave the cluster's messages server-side while it is gated.
-			b.config.observeIdle(cluster)
 			select {
 			case <-b.stopCh:
 				return
@@ -318,8 +317,9 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 		}
 
 		if len(result.msgs) == 0 {
-			b.config.observeIdle(cluster)
-			// No messages, wait before polling again
+			// No messages, wait before polling again.
+			// An empty fetch is not an empty backlog: a failing message waiting out its redelivery delay is still in the stream.
+			// So the age gauge is left alone here and reset by the depth read.
 			select {
 			case <-b.stopCh:
 				return
@@ -431,7 +431,7 @@ func (b *natsBackend) housekeep(ctx context.Context, cluster types.ClusterID) {
 }
 
 // housekeepingPass runs the steps of one housekeeping pass that are due, each read under its own deadline.
-// The depth read, which also releases dead-letter counts, is due on every pass.
+// The depth read, which also resets the age gauge at a depth of zero and releases dead-letter counts, is due on every pass.
 // The consumer check is due once checkDue has passed on the clock.
 // Its interval is measured on the clock and not counted in ticks,
 // because a pass slower than a tick drops the ticks in between.
@@ -926,8 +926,9 @@ func (b *natsBackend) recordDrop(msg ReplayMessage, err error, reason string) {
 }
 
 // reportDepth publishes the outstanding message count for a cluster as the queue depth gauge,
+// resets the cluster's age gauge when that count is zero,
 // and releases the dead-letter counts of the sequences below the stream's first sequence, which the same reply carries.
-// A read that fails, or that Stop cancels, publishes and releases nothing.
+// A read that fails, or that Stop cancels, publishes, resets and releases nothing.
 // The release covers the whole stream, so each cluster's read releases the counts of both clusters.
 func (b *natsBackend) reportDepth(ctx context.Context, cluster types.ClusterID) {
 	depth, firstSeq, err := b.replayer.clusterDepth(ctx, cluster)
@@ -940,6 +941,14 @@ func (b *natsBackend) reportDepth(ctx context.Context, cluster types.ClusterID) 
 		return
 	}
 	b.config.Metrics.SetReplayQueueDepth(cluster, depth)
+	if depth == 0 {
+		// The only reset of the age gauge: the stream keeps a message until it is acknowledged,
+		// so a depth of zero means nothing is waiting and nothing is being executed.
+		// The fetch loop sets the gauge from its own goroutine,
+		// so this zero can land after the age of a message published and taken since the reply was built;
+		// the gauge then reads 0 until that message, or the next one, is taken again.
+		b.config.observeIdle(cluster)
+	}
 	b.forgetDeadLettersBelow(firstSeq)
 }
 
