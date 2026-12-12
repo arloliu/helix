@@ -1010,7 +1010,7 @@ func redeliverySchedule(ackWait, maxDelay time.Duration) []time.Duration {
 	}
 	limit := max(maxDelay, ackWait)
 	schedule := make([]time.Duration, 0, maxRedeliverySteps)
-	for d := ackWait; len(schedule) < maxRedeliverySteps && d < limit; d *= 2 {
+	for d := ackWait; len(schedule) < maxRedeliverySteps && d < limit; d = doubleWithin(d, limit) {
 		schedule = append(schedule, d)
 	}
 	if len(schedule) < maxRedeliverySteps {

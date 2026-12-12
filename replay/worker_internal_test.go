@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,11 +33,42 @@ func TestWorkerBackoffCalculation(t *testing.T) {
 		{4, 100 * time.Millisecond, 1 * time.Second, 800 * time.Millisecond},
 		{5, 100 * time.Millisecond, 1 * time.Second, 1 * time.Second}, // Capped at max
 		{10, 100 * time.Millisecond, 1 * time.Second, 1 * time.Second},
+		// A cap that is no power-of-two multiple of the delay:
+		// a delay of half the cap, rounded down, is still doubled, and the next is the cap.
+		{2, 3 * time.Nanosecond, 7 * time.Nanosecond, 6 * time.Nanosecond},
+		{3, 3 * time.Nanosecond, 7 * time.Nanosecond, 7 * time.Nanosecond},
 	}
 
 	for _, tt := range tests {
 		delay := calculateBackoff(tt.attempt, tt.retryDelay, tt.maxDelay)
 		assert.Equal(t, tt.expected, delay, "attempt %d", tt.attempt)
+	}
+}
+
+// Validation sets no upper bound on the delays,
+// so a cap near the type's limit must not let a doubling wrap past it.
+func TestWorkerBackoffCalculationSaturatesNearTheDurationLimit(t *testing.T) {
+	maxDelay := time.Duration(math.MaxInt64)
+	tests := []struct {
+		name       string
+		retryDelay time.Duration
+	}{
+		{"1<<62", 1 << 62},
+		{"1<<61", 1 << 61},
+		{"3<<61", 3 << 61},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var prev time.Duration
+			for attempt := 1; attempt <= 70; attempt++ {
+				delay := calculateBackoff(attempt, tt.retryDelay, maxDelay)
+				require.Positive(t, delay, "attempt %d", attempt)
+				require.GreaterOrEqual(t, delay, prev, "attempt %d", attempt)
+				prev = delay
+			}
+			require.Equal(t, maxDelay, prev, "the last delay is the cap")
+		})
 	}
 }
 
