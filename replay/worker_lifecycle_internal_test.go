@@ -73,6 +73,27 @@ func TestWorker_StartFromACallbackDuringStopReturnsAtOnce(t *testing.T) {
 	awaitClosed(t, stopped, "Stop must return")
 }
 
+// TestWorker_SetClusterNamesFromACallbackDuringStopReturnsAtOnce pins that SetClusterNames called from a worker callback
+// while a stop is in progress returns at once and changes nothing,
+// because Stop does not hold the lifecycle lock while it waits.
+func TestWorker_SetClusterNamesFromACallbackDuringStopReturnsAtOnce(t *testing.T) {
+	renamed := make(chan types.ClusterNames, 1)
+	var worker *Worker
+	stopped := stopWithQueuedPayload(t, func(w *Worker) {
+		worker = w
+		w.SetClusterNames(types.ClusterNames{A: "renamed-a", B: "renamed-b"})
+		renamed <- w.config.ClusterNames
+	})
+	select {
+	case names := <-renamed:
+		require.Equal(t, DefaultWorkerConfig().ClusterNames, names, "a call after Start changes nothing")
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetClusterNames did not return from inside OnDrop")
+	}
+	awaitClosed(t, stopped, "Stop must return")
+	require.Equal(t, DefaultWorkerConfig().ClusterNames, worker.config.ClusterNames)
+}
+
 // TestWorker_StopBeforeStartIsANoOpAndStopIsTerminal pins the lifecycle errors:
 // a Stop before Start changes nothing,
 // and a Stop after Start is terminal.
