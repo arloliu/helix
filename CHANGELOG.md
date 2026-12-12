@@ -295,6 +295,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and only then begin the publish that `WithPublishTimeout` bounds.
   The three calls now read the closed state without the lock.
   Every fetch, `Close` and building a `RetryWhileRetained` worker on the replayer still wait for a creation in flight.
+- **A NATS worker's `Stop` no longer waits for a manual `Pending` or `PendingByCluster` to return.**
+  The replayer reads the stream's state one call at a time,
+  and a call that waited for another call's read went on waiting after its own context had ended.
+  So a worker's depth read or eviction poll, which `Stop` cancels,
+  held `Stop` until a manual call on the same replayer returned, for as long as that call's deadline allowed.
+  `Pending`, `PendingByCluster` and the worker's reads now stop waiting when their context ends,
+  and return `helix: failed to get stream info` wrapping the context's error,
+  the error a read whose context had ended already returned.
+  A call that finds no read in flight behaves as before.
+  `Stop` still waits for a consumer creation in flight on the same replayer.
 - **A NATS consumer created before a `RetryWhileRetained` worker was built no longer keeps its delivery limit.**
   A replayer that had already fetched through a manual `DequeueByPriority` had created that consumer then,
   with `WithMaxDeliver` as the delivery limit, and went on using it as created.

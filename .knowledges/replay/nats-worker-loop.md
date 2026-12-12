@@ -7,7 +7,7 @@ status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-13T00:00:00Z}
 sources:
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
-  - {resource: replay/nats.go, digest: sha256:fa00f5c6cf6331f9, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:bcb58a52d100b281, revision: 06386a0}
   - {resource: replay/worker.go, digest: sha256:188a697a5027d295, revision: 06386a0}
   - {resource: replay/validation.go, digest: sha256:c187cd7d5d6ad39d, revision: 2075478}
 ---
@@ -248,9 +248,9 @@ has written them with unlimited deliveries.
 - A mark that blocks on a stalled socket holds the lease mutex, and a settle of that cluster waits for it;
   the settle's own publish would wait on the same connection.
 
-- A depth read that does not end with its context holds `start`, and with it `Worker.Stop`, until it returns.
-  The read waits for the replayer's stream-info mutex without watching its context,
-  so a manual `Pending` call that holds the mutex under a context of its own is one way to get there.
+- A depth read holds `start`, and with it `Worker.Stop`, until it returns; it relies on its context to end.
+  Its wait for the replayer's stream-info lock ends with that context,
+  so a manual `Pending` that holds the lock under a context of its own does not hold `Stop`.
 - A pass slower than the interval delays the next one and the ticks in between are dropped,
   so the gauge is then older than a second.
 - A failed read logs "failed to read replay backlog depth" at Debug and leaves the gauge at its last value;
@@ -282,4 +282,4 @@ has written them with unlimited deliveries.
   `(*natsBackend).housekeepingPass`, `(*natsBackend).reportDepth`, `(*natsBackend).checkBoundStream`
 - tick seam: `replay/nats_worker.go` → `(*natsBackend).ticker`, `natsLoop`, `natsHousekeepingLoop`, `natsLeaseLoop`
 - stop check: `replay/nats_worker.go` → `(*natsBackend).stopping`; `replay/worker.go` → `stopContext`
-- stream-info mutex: `replay/nats.go` → `(*NATSReplayer).streamInfo`, `(*NATSReplayer).PendingByCluster`
+- stream-info lock: `replay/nats.go` → `(*NATSReplayer).streamInfo`, `streamInfoLock`, `(*NATSReplayer).PendingByCluster`

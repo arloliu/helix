@@ -6,7 +6,7 @@ tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, 
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-13T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:fa00f5c6cf6331f9, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:bcb58a52d100b281, revision: 06386a0}
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
   - {resource: replay/worker.go, digest: sha256:188a697a5027d295, revision: 06386a0}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:0ccf0c312c4b4764, revision: 06386a0}
@@ -208,6 +208,9 @@ and with them `Close`, `invalidateConsumer` and `enableRetainedDelivery`,
 which the constructor of a `RetryWhileRetained` worker calls.
 It does not hold back `Enqueue`, `Pending` or `PendingByCluster`.
 The last two wait for `infoMu` instead, which serializes the stream-info read.
+A caller that has to wait for it stops when its context ends, without reading the stream;
+a waiter that gets the lock after its context has ended gives it back at once.
+One that finds it free takes it whatever its context, and the client then returns the context's error.
 
 Why `getOrCreateConsumer` reads the flag a second time, under the write lock:
 a dequeue can pass its own check, lose the processor to `Close`, and reach the creation afterwards.
@@ -225,6 +228,8 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - The closed flag never goes back to clear.
 - `Enqueue`, `Pending` and `PendingByCluster` do not take `mu`.
 - `infoMu` is never taken while `mu` is held.
+- One `stream.Info` runs at a time;
+  a caller whose context ends while it waits for `infoMu` reads nothing and returns without holding the lock.
 - Every `CreateOrUpdateConsumer` request carries what `consumerConfig` returned under the same hold of the write lock.
 - `enableRetainedDelivery` empties the cache map and never replaces it, so the cache of a closed replayer stays nil.
 - `redeliveryBackoff` is only ever replaced by another schedule, and is never set on a replayer whose first worker ran `RetryBounded`.
@@ -314,4 +319,4 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - close: `replay/nats.go` → `(*NATSReplayer).Close`
 - flag readers without the lock: `replay/nats.go` → `(*NATSReplayer).Enqueue`, `(*NATSReplayer).Pending`,
   `(*NATSReplayer).PendingByCluster`
-- stream-info mutex: `replay/nats.go` → `(*NATSReplayer).streamInfo`
+- stream-info lock: `replay/nats.go` → `(*NATSReplayer).streamInfo`, `streamInfoLock`
