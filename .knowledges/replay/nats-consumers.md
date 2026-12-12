@@ -1,13 +1,15 @@
 ---
 type: Mechanic
 title: NATS consumers
-description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, which consumers a worker's check compares with that configuration and when, which calls wait for a write, and what its lock and its closed flag each protect.
-tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, max-deliver, backoff, retained-delivery, lock, closed-flag, close, enqueue]
+description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, which calls wait for a write, and what its lock and its closed flag each protect.
+tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, metrics, max-deliver, backoff, retained-delivery, lock, closed-flag, close, enqueue]
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:bebe7c078cb64b02, revision: 2075478}
-  - {resource: replay/nats_worker.go, digest: sha256:6cc23b12eb6bc276, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:2cb69618468e8649, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:8757e09e35dc3f17, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:75ac0ed8cdc6f557, revision: 2075478}
+  - {resource: types/replay_consumer_metrics.go, digest: sha256:ffd3e4229cffda4f, revision: 2075478}
 ---
 
 # What it does
@@ -24,6 +26,8 @@ or what keeps a closed replayer from getting a consumer cache back.
 and logs each setting that differs from its own.
 It does not say what makes a consumer one the worker compares, why the read does not go through the cached handle,
 or what the 30 seconds are counted from.
+The Godoc of `types.ReplayConsumerMetrics` says when a worker sets and clears the four consumer gauges.
+It does not say which code makes those calls, or why a stopping worker clears them only after its last check has returned.
 
 # How it works
 
@@ -69,9 +73,12 @@ Nothing sets `redeliveryBackoff` back to nil.
 **The consumer check.**
 `checkConsumers` is the second step of a NATS worker's housekeeping pass
 (see [NATS worker loop](/replay/nats-worker-loop.md) for the pass).
-For each of the cluster's two durables, high priority first, it calls `checkConsumer` under a five-second deadline of its own
+For each of the cluster's two durables, high priority first, it calls `checkConsumer` under a five-second deadline of its own,
+hands the result to `reportConsumer` for the gauges,
 and logs what comes back: a failed read at Debug, and one Error line for each setting that differs,
 with the consumer, the setting, the value expected and the value found.
+`checkConsumer` returns a `consumerCheck`: the info the server sent, whether the durable was compared, and the settings that differ.
+The zero value stands for a durable that was not read or does not exist, and is what a failed read returns beside its error.
 `checkConsumer` does four things for one durable:
 
 1. Under the read lock of `mu`, it takes the cached handle, if there is one, and builds what `consumerConfig` would send now.
@@ -80,6 +87,7 @@ with the consumer, the setting, the value expected and the value found.
    It does not call `Info` on the cached handle: that stores the answer in the handle, without a lock, while a fetch may be using it.
 3. It stops without comparing when no handle was cached, when the configuration could not be built,
    or when the cache, read under the lock again, no longer holds that same handle.
+   The result then carries the info and nothing else.
 4. Otherwise `differingConsumerSettings` compares `MaxDeliver`, `BackOff`, `MaxAckPending`, `MaxRequestBatch` and `AckWait`.
    `BackOff` is compared as a sequence, so an absent schedule equals an empty one.
 
@@ -100,6 +108,35 @@ When it runs:
 and runs the check when that time has passed.
 The next one is due `consumerCheckInterval` after the clock value read before the check, not after its end.
 The interval is not counted in ticks, because a pass slower than a tick drops the ticks in between.
+
+**The consumer gauges.**
+`reportConsumer` is the only code that calls the eight methods of `types.ReplayConsumerMetrics`.
+It makes one call for each of the four gauges of one durable, a set or a clear, from one `consumerCheck`:
+
+| What the check found | Pending count | Limit | Undelivered count | Mismatch count |
+|---|---|---|---|---|
+| Read and compared | set to `NumAckPending` | set to `Config.MaxAckPending` | set to `NumPending` | set to the number of settings that differ |
+| Read and not compared (step 3) | set | set | set | cleared |
+| Not read: the durable does not exist, the read failed, the replayer is closed or has no stream | cleared | cleared | cleared | cleared |
+
+All three values come from the info the server sent, so the limit is the one in force and not this replayer's `MaxAckPending`.
+`undeliveredCount` converts `NumPending`, which is unsigned, and reports a count past the largest int as the largest int.
+The mismatch count is cleared, not set to zero, when nothing was compared: zero would say the settings agree.
+`checkConsumers` calls `reportConsumer` once for each durable on every check, after a failed read as well,
+so each series is exported only while the worker's latest check of that durable produced its number.
+
+A worker that stops withdraws all four gauges of both durables of the cluster:
+the deferred function in `start` that joins the housekeeping goroutine calls `reportConsumer` with the zero check afterwards.
+The order matters.
+`Stop` cancels a consumer read in flight, but a read that already holds its answer still returns it,
+and the check then reports it; a withdrawal made before the join would be followed by that report,
+and the series would outlive the worker.
+
+The collector is `WorkerConfig.consumerMetrics`: the worker's `Metrics` when it implements the interface,
+and a no-op otherwise.
+`resolveOptionalMetrics` resolves it once beside the backlog and stream recorders,
+and clears all three first, so a collector `Worker.SetMetrics` injects after construction receives the gauges.
+The series carry a cluster and a priority and nothing that names a worker.
 
 **The lock and the flag.**
 `mu` guards the cache and `redeliveryBackoff`, the schedule `enableRetainedDelivery` installs.
@@ -135,6 +172,9 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - `redeliveryBackoff` is only ever replaced by another schedule.
 - The consumer check sends consumer-info requests and nothing else, and never writes the cache.
 - A durable is compared only when the cache held the same handle for it before and after the read.
+- Every check makes exactly one call, a set or a clear, for each of the four gauges of each durable it covers.
+- The mismatch gauge is set only for a durable that was compared in the same check.
+- A worker's withdrawal of its consumer gauges at stop runs after its housekeeping goroutine has returned.
 
 # Failure modes
 
@@ -165,6 +205,10 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - `Stop` cancels a consumer read in flight.
   The check does not look at the stop between its two durables, so the second is then read with a cancelled context,
   fails at once and is logged at Debug.
+- Two workers that report to one collector write the same series, and nothing counts the reporters of one.
+  The worker that stops withdraws series the other still reports, until the other's next check sets them again.
+  On two replayers with different settings the shared mismatch series alternates between the two counts.
+- A process that is denied the consumer-info read never sets a gauge: every check clears all four.
 
 # Where to look
 
@@ -175,6 +219,10 @@ the flag only ever goes from clear to set, and nothing those calls do afterwards
 - consumer check: `replay/nats.go` → `(*NATSReplayer).checkConsumer`, `differingConsumerSettings`,
   `(*NATSReplayer).workerConsumer`;
   `replay/nats_worker.go` → `(*natsBackend).checkConsumers`, `(*natsBackend).housekeepingPass`, `consumerCheckInterval`
+- consumer gauges: `replay/nats.go` → `consumerCheck`;
+  `replay/nats_worker.go` → `(*natsBackend).reportConsumer`, `undeliveredCount`, `workerPriorities`, `(*natsBackend).start`;
+  `replay/worker.go` → `(*WorkerConfig).consumerMetrics`, `(*WorkerConfig).resolveOptionalMetrics`;
+  `types/replay_consumer_metrics.go` → `ReplayConsumerMetrics`
 - callers: `replay/nats.go` → `(*NATSReplayer).Dequeue`, `(*NATSReplayer).dequeueWithWait`
 - drop of one handle: `replay/nats.go` → `(*NATSReplayer).invalidateConsumer`, `(*NATSReplayer).fetchReplayMessages`,
   `isConsumerGoneErr`

@@ -6,9 +6,9 @@ tags: [replay, nats, worker, fetch, fetch-wait, suspected-stall, batch-size, lea
 status: draft
 generated: {by: "claude/fable-5.2", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: replay/nats_worker.go, digest: sha256:6cc23b12eb6bc276, revision: 2075478}
-  - {resource: replay/nats.go, digest: sha256:bebe7c078cb64b02, revision: 2075478}
-  - {resource: replay/worker.go, digest: sha256:49efc2d77a554cdf, revision: 2075478}
+  - {resource: replay/nats_worker.go, digest: sha256:8757e09e35dc3f17, revision: 2075478}
+  - {resource: replay/nats.go, digest: sha256:2cb69618468e8649, revision: 2075478}
+  - {resource: replay/worker.go, digest: sha256:75ac0ed8cdc6f557, revision: 2075478}
   - {resource: replay/validation.go, digest: sha256:0dceffa4ce6be338, revision: 2075478}
 ---
 
@@ -129,6 +129,8 @@ Messages returned by the exported `Dequeue` and `DequeueByPriority` never pass t
 **The housekeeping loop.**
 `start` launches one more goroutine per cluster, `housekeep`, under the stop context it creates,
 and joins it before it returns: one deferred function cancels the context first and waits second.
+Third, the same function withdraws the cluster's consumer gauges, once no check can report after it
+([NATS consumers](/replay/nats-consumers.md) says why the order matters).
 `housekeep` runs `housekeepingPass` once when it starts and once on every tick of `depthRefreshInterval`.
 Before each pass it checks the stop channel and the context,
 so a tick that was already waiting when `Stop` arrived starts nothing.
@@ -137,7 +139,8 @@ It has two.
 `reportDepth` runs on every pass, under five seconds, and sets the queue depth gauge when the read succeeds.
 `checkConsumers` runs on the pass at start and then on the first pass that finds `consumerCheckInterval` elapsed on the clock
 since the check before it began;
-it reads the cluster's two consumers, each under five seconds, and logs the settings that differ from this process's own
+it reads the cluster's two consumers, each under five seconds, reports what it read to the consumer gauges,
+and logs the settings that differ from this process's own
 ([NATS consumers](/replay/nats-consumers.md) says which consumers it compares).
 The clock is `time.Now`, or the `now` test seam, and is read after the depth read.
 A pass that runs a check keeps the cluster's next depth read waiting for those two reads.

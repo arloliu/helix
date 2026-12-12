@@ -119,3 +119,18 @@
   and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the digests of
   `replay/nats.go`, `replay/nats_worker.go` and `replay/worker.go` only;
   the edit is the consumer check and Godoc on the options, which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) adds the four consumer gauges:
+  that `reportConsumer` makes one call, a set or a clear, for each gauge of each durable on every check,
+  the table of which result sets and which clears, that the values are the server's and not this replayer's settings,
+  and why a stopping worker withdraws its gauges only after the housekeeping goroutine has returned.
+  It newly cites `replay/worker.go`, for the accessor that resolves the collector, and `types/replay_consumer_metrics.go`.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) adds the third thing the deferred function in `start` does,
+  the withdrawal of the cluster's consumer gauges after the join, and that the consumer check reports to those gauges.
+  [Cluster gate](/replay/cluster-gate.md), [Replay argument encoding](/replay/argument-encoding.md)
+  and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the digests of
+  `replay/nats.go`, `replay/nats_worker.go` and `replay/worker.go` only;
+  the edit is the consumer gauges, which those entries do not describe.
+* **Creation**: [Series created on first use](/contrib/metrics/vm/first-use-series.md) records
+  which series the VictoriaMetrics collector registers at a recorder's first call,
+  how a replay consumer gauge is registered together with its value so no scrape exports it at zero first,
+  and that those four are the only series the collector removes.

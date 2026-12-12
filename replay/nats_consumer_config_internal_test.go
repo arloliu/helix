@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/arloliu/helix/internal/logging"
+	"github.com/arloliu/helix/internal/metrics"
 	"github.com/arloliu/helix/types"
 )
 
@@ -533,6 +536,7 @@ func TestNATSBackend_ConsumerCheckLogsNothingInAUniformFleet(t *testing.T) {
 // TestNATSBackend_ConsumerCheckNamesEachSettingThatDiffersAndWritesNothing pins what a check does about a consumer
 // that holds another value than this process would write:
 // one Error line for each setting that differs, with the value expected and the value found, on every check,
+// a mismatch count that is the number of those lines,
 // and no write, by the check or by the fetch that follows it.
 func TestNATSBackend_ConsumerCheckNamesEachSettingThatDiffersAndWritesNothing(t *testing.T) {
 	js := startNATSForTest(t)
@@ -589,16 +593,18 @@ func TestNATSBackend_ConsumerCheckNamesEachSettingThatDiffersAndWritesNothing(t 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r, stream := checkedReplayer(t, js, tt.stream, tt.replayerOpts...)
-			b, logger := checkedBackend(t, r, tt.workerOpts...)
+			rec := newGaugeRecorder()
+			b, logger := checkedBackend(t, r, append(tt.workerOpts, WithWorkerMetrics(rec))...)
 			establish(t, r)
 			written := rewrite(t, js, tt.stream, tt.another)
 			writes := stream.writes.Load()
 
-			for _, check := range []string{"the first check", "the check after it"} {
+			for i, check := range []string{"the first check", "the check after it"} {
 				b.checkConsumers(t.Context(), types.ClusterA)
 
 				stream.awaitCheck(t, check)
 				require.Equal(t, tt.want, logger.logged(), check)
+				require.Equal(t, slices.Repeat([]gaugeCall{setTo(len(tt.want))}, i+1), rec.history(types.PriorityHigh, mismatchGauge), check)
 				require.Equal(t, written, consumerInfo(t, js, tt.stream).Config, "%s must leave the consumer as it found it", check)
 			}
 
@@ -622,6 +628,50 @@ func TestDifferingConsumerSettings_AnAbsentScheduleIsAnEmptyOne(t *testing.T) {
 
 	require.Empty(t, differingConsumerSettings(absent, empty))
 	require.Empty(t, differingConsumerSettings(empty, absent))
+}
+
+// emptyScheduleConsumer is a consumer whose info carries an empty schedule where the server sent none.
+type emptyScheduleConsumer struct {
+	jetstream.Consumer
+	info *jetstream.ConsumerInfo
+}
+
+func (c emptyScheduleConsumer) CachedInfo() *jetstream.ConsumerInfo { return c.info }
+
+// TestNATSBackend_ConsumerCheckCountsAnEmptyScheduleAsNoMismatch pins the same for the check as a whole:
+// a consumer that comes back with an empty schedule, where this process would write none, is logged by no line and counted as zero settings.
+func TestNATSBackend_ConsumerCheckCountsAnEmptyScheduleAsNoMismatch(t *testing.T) {
+	js := startNATSForTest(t)
+	r, stream := checkedReplayer(t, js, "EMPTY-SCHEDULE")
+	rec := newGaugeRecorder()
+	b, logger := checkedBackend(t, r, WithRetryPolicy(RetryBounded), WithWorkerMetrics(rec))
+	establish(t, r)
+	stream.arm(func(_ context.Context, read func() (jetstream.Consumer, error)) (jetstream.Consumer, error) {
+		consumer, err := read()
+		if err != nil {
+			return nil, err
+		}
+		info := *consumer.CachedInfo()
+		if info.Config.BackOff != nil {
+			return nil, fmt.Errorf("the server holds the schedule %v, and the test needs a consumer without one", info.Config.BackOff)
+		}
+		info.Config.BackOff = []time.Duration{}
+
+		return emptyScheduleConsumer{Consumer: consumer, info: &info}, nil
+	})
+
+	b.checkConsumers(t.Context(), types.ClusterA)
+
+	require.Empty(t, logger.logged())
+	require.Equal(t, []gaugeCall{setTo(0)}, rec.history(types.PriorityHigh, mismatchGauge))
+}
+
+// TestUndeliveredCount_ACountPastTheLargestIntIsReportedAsTheLargestInt pins the conversion of the one count the server sends unsigned.
+func TestUndeliveredCount_ACountPastTheLargestIntIsReportedAsTheLargestInt(t *testing.T) {
+	require.Equal(t, 2, undeliveredCount(2))
+	require.Equal(t, math.MaxInt, undeliveredCount(uint64(math.MaxInt)))
+	require.Equal(t, math.MaxInt, undeliveredCount(uint64(math.MaxInt)+1))
+	require.Equal(t, math.MaxInt, undeliveredCount(math.MaxUint64))
 }
 
 // TestNATSBackend_ConsumerCheckReportsNothingItCannotCompare pins the consumers a check says nothing about:
@@ -946,5 +996,499 @@ func TestNATSBackend_StopCancelsAConsumerReadInFlightAndStartJoinsIt(t *testing.
 		}
 		release()
 		awaitClosed(t, returned, "start did not return after the consumer read ended")
+	})
+}
+
+// The four consumer gauges, by the name a test reads their calls under.
+const (
+	ackPendingGauge    = "ack_pending"
+	maxAckPendingGauge = "max_ack_pending"
+	undeliveredGauge   = "undelivered"
+	mismatchGauge      = "config_mismatch"
+)
+
+// gaugeCall is one call a worker made for one consumer gauge: a set with its value, or a clear.
+type gaugeCall struct {
+	set   bool
+	value int
+}
+
+// setTo is a set call with value v.
+func setTo(v int) gaugeCall { return gaugeCall{set: true, value: v} }
+
+// cleared is a clear call.
+var cleared = gaugeCall{}
+
+// gaugeCalls is one call for each gauge of a consumer, by gauge.
+type gaugeCalls map[string]gaugeCall
+
+// reported is the calls of a check that read a consumer and compared it.
+func reported(pending, limit, undelivered, mismatch int) gaugeCalls {
+	return gaugeCalls{
+		ackPendingGauge: setTo(pending), maxAckPendingGauge: setTo(limit),
+		undeliveredGauge: setTo(undelivered), mismatchGauge: setTo(mismatch),
+	}
+}
+
+// reportedUncompared is the calls of a check that read a consumer and did not compare it.
+func reportedUncompared(pending, limit, undelivered int) gaugeCalls {
+	return gaugeCalls{
+		ackPendingGauge: setTo(pending), maxAckPendingGauge: setTo(limit),
+		undeliveredGauge: setTo(undelivered), mismatchGauge: cleared,
+	}
+}
+
+// withdrawn is the calls that leave a consumer without any series.
+var withdrawn = gaugeCalls{
+	ackPendingGauge: cleared, maxAckPendingGauge: cleared, undeliveredGauge: cleared, mismatchGauge: cleared,
+}
+
+// gaugeRecorder is a collector that keeps every call a worker makes for the consumer gauges, in order.
+// Everything else it discards, through the no-op it embeds.
+type gaugeRecorder struct {
+	*metrics.NopMetrics
+	mu    sync.Mutex
+	calls map[gaugeSeries][]gaugeCall
+}
+
+// gaugeSeries names one gauge of one consumer.
+type gaugeSeries struct {
+	cluster  types.ClusterID
+	priority types.PriorityLevel
+	gauge    string
+}
+
+func newGaugeRecorder() *gaugeRecorder {
+	return &gaugeRecorder{NopMetrics: metrics.NewNopMetrics(), calls: make(map[gaugeSeries][]gaugeCall)}
+}
+
+func (g *gaugeRecorder) record(cluster types.ClusterID, priority types.PriorityLevel, gauge string, call gaugeCall) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	series := gaugeSeries{cluster: cluster, priority: priority, gauge: gauge}
+	g.calls[series] = append(g.calls[series], call)
+}
+
+func (g *gaugeRecorder) SetReplayConsumerAckPending(cluster types.ClusterID, priority types.PriorityLevel, pending int) {
+	g.record(cluster, priority, ackPendingGauge, setTo(pending))
+}
+
+func (g *gaugeRecorder) ClearReplayConsumerAckPending(cluster types.ClusterID, priority types.PriorityLevel) {
+	g.record(cluster, priority, ackPendingGauge, cleared)
+}
+
+func (g *gaugeRecorder) SetReplayConsumerMaxAckPending(cluster types.ClusterID, priority types.PriorityLevel, limit int) {
+	g.record(cluster, priority, maxAckPendingGauge, setTo(limit))
+}
+
+func (g *gaugeRecorder) ClearReplayConsumerMaxAckPending(cluster types.ClusterID, priority types.PriorityLevel) {
+	g.record(cluster, priority, maxAckPendingGauge, cleared)
+}
+
+func (g *gaugeRecorder) SetReplayConsumerUndelivered(cluster types.ClusterID, priority types.PriorityLevel, undelivered int) {
+	g.record(cluster, priority, undeliveredGauge, setTo(undelivered))
+}
+
+func (g *gaugeRecorder) ClearReplayConsumerUndelivered(cluster types.ClusterID, priority types.PriorityLevel) {
+	g.record(cluster, priority, undeliveredGauge, cleared)
+}
+
+func (g *gaugeRecorder) SetReplayConsumerConfigMismatch(cluster types.ClusterID, priority types.PriorityLevel, fields int) {
+	g.record(cluster, priority, mismatchGauge, setTo(fields))
+}
+
+func (g *gaugeRecorder) ClearReplayConsumerConfigMismatch(cluster types.ClusterID, priority types.PriorityLevel) {
+	g.record(cluster, priority, mismatchGauge, cleared)
+}
+
+// history returns every call made for one gauge of a consumer of cluster A, in order.
+func (g *gaugeRecorder) history(priority types.PriorityLevel, gauge string) []gaugeCall {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return slices.Clone(g.calls[gaugeSeries{cluster: types.ClusterA, priority: priority, gauge: gauge}])
+}
+
+// last returns the latest call for each gauge of a consumer of cluster A; a gauge that was never called is absent.
+func (g *gaugeRecorder) last(priority types.PriorityLevel) gaugeCalls {
+	last := gaugeCalls{}
+	for _, gauge := range []string{ackPendingGauge, maxAckPendingGauge, undeliveredGauge, mismatchGauge} {
+		if calls := g.history(priority, gauge); len(calls) > 0 {
+			last[gauge] = calls[len(calls)-1]
+		}
+	}
+
+	return last
+}
+
+// holdOneDelivery stores three high-priority messages for cluster A before either of its consumers exists,
+// and then makes r create both and fetch one message, which it leaves unsettled.
+// The high-priority consumer then holds one delivery nobody has acknowledged and two messages it has not delivered,
+// and the low-priority one holds nothing.
+// The order makes the undelivered count exact: a consumer created after the messages are stored takes its count from the stream,
+// while one that already exists is told of a new message some time after the publish was acknowledged.
+func holdOneDelivery(t *testing.T, r *NATSReplayer) {
+	t.Helper()
+	enqueueNumbered(t, r, 3)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	msgs, err := r.DequeueByPriority(ctx, types.ClusterA, types.PriorityHigh, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	establish(t, r)
+}
+
+// TestNATSBackend_ConsumerCheckReportsWhatTheServerReturned pins the four gauges of a consumer the check compared:
+// the pending count, the limit and the undelivered count are the server's, not this process's settings,
+// and the mismatch count is the number of settings the same check logged.
+func TestNATSBackend_ConsumerCheckReportsWhatTheServerReturned(t *testing.T) {
+	js := startNATSForTest(t)
+	const stream = "REPORTED"
+	r, _ := checkedReplayer(t, js, stream)
+	rec := newGaugeRecorder()
+	b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+	holdOneDelivery(t, r)
+
+	b.checkConsumers(t.Context(), types.ClusterA)
+
+	require.Equal(t, reported(1, 1000, 2, 0), rec.last(types.PriorityHigh))
+	require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
+
+	// The limit another process wrote is the one in force, and the one reported.
+	rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxAckPending = 7 })
+	b.checkConsumers(t.Context(), types.ClusterA)
+
+	require.Equal(t, reported(1, 7, 2, 1), rec.last(types.PriorityHigh))
+	require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
+
+	// The limit is written back first, so the count below is of the two settings a manual consumer writes.
+	rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxAckPending = 1000 })
+	rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxDeliver, cfg.BackOff = 5, nil })
+	b.checkConsumers(t.Context(), types.ClusterA)
+
+	require.Equal(t, reported(1, 1000, 2, 2), rec.last(types.PriorityHigh))
+	require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
+}
+
+// TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor pins when a check clears a consumer's gauges.
+// A consumer it could not read, or that does not exist, loses all four.
+// One it read and did not compare keeps the three the server answered and loses the mismatch count,
+// which is never set to zero for a consumer nothing was compared with.
+// Each row but two first brings the four gauges to a value, so a clear that is missing leaves that value as the last call.
+func TestNATSBackend_ConsumerCheckWithdrawsEveryGaugeItHasNoValueFor(t *testing.T) {
+	js := startNATSForTest(t)
+	high := workerConsumerName("high", types.ClusterA)
+	// seeded returns a backend whose check has just reported cluster A's high-priority consumer,
+	// which holds a pending limit of 7 that another process wrote.
+	seeded := func(t *testing.T, stream string) (*NATSReplayer, *observedStream, *natsBackend, *gaugeRecorder) {
+		t.Helper()
+		r, observed := checkedReplayer(t, js, stream)
+		rec := newGaugeRecorder()
+		b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+		holdOneDelivery(t, r)
+		rewrite(t, js, stream, func(cfg *jetstream.ConsumerConfig) { cfg.MaxAckPending = 7 })
+		b.checkConsumers(t.Context(), types.ClusterA)
+		require.Equal(t, reported(1, 7, 2, 1), rec.last(types.PriorityHigh))
+
+		return r, observed, b, rec
+	}
+
+	t.Run("a read that fails", func(t *testing.T) {
+		_, observed, b, rec := seeded(t, "GAUGE-UNREAD")
+		observed.arm(func(context.Context, func() (jetstream.Consumer, error)) (jetstream.Consumer, error) {
+			return nil, errors.New("consumer info unavailable")
+		})
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, withdrawn, rec.last(types.PriorityHigh))
+	})
+
+	t.Run("a consumer that was deleted", func(t *testing.T) {
+		_, _, b, rec := seeded(t, "GAUGE-DELETED")
+		require.NoError(t, js.DeleteConsumer(t.Context(), "GAUGE-DELETED", high))
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, withdrawn, rec.last(types.PriorityHigh))
+		_, err := js.Consumer(t.Context(), "GAUGE-DELETED", high)
+		require.ErrorIs(t, err, jetstream.ErrConsumerNotFound, "the check must not create the consumer again")
+	})
+
+	t.Run("a handle dropped because a retained worker was built", func(t *testing.T) {
+		r, _, b, rec := seeded(t, "GAUGE-REBUILT")
+		NewNATSWorker(r, succeed)
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, reportedUncompared(1, 7, 2), rec.last(types.PriorityHigh))
+	})
+
+	t.Run("a handle dropped because the consumer was reported gone", func(t *testing.T) {
+		r, _, b, rec := seeded(t, "GAUGE-INVALIDATED")
+		r.invalidateConsumer(high)
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, reportedUncompared(1, 7, 2), rec.last(types.PriorityHigh))
+	})
+
+	t.Run("a handle dropped during the read", func(t *testing.T) {
+		r, observed, b, rec := seeded(t, "GAUGE-DROPPED")
+		observed.arm(func(_ context.Context, read func() (jetstream.Consumer, error)) (jetstream.Consumer, error) {
+			NewNATSWorker(r, succeed)
+
+			return read()
+		})
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, reportedUncompared(1, 7, 2), rec.last(types.PriorityHigh))
+	})
+
+	t.Run("a closed replayer", func(t *testing.T) {
+		r, observed, b, rec := seeded(t, "GAUGE-CLOSED")
+		observed.awaitCheck(t, "the check that reported the consumer")
+		require.NoError(t, r.Close())
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, withdrawn, rec.last(types.PriorityHigh))
+		require.Empty(t, observed.reads, "a closed replayer is not read")
+	})
+
+	// The two rows below have no earlier value, so they assert every call of the check.
+	t.Run("a consumer this process has not written", func(t *testing.T) {
+		// Another process created the consumers, with a pending limit of its own.
+		another := newTestReplayer(t, js, "GAUGE-UNWRITTEN", "GAUGE-UNWRITTEN", WithMaxAckPending(7))
+		holdOneDelivery(t, another)
+		r, _ := checkedReplayer(t, js, "GAUGE-UNWRITTEN")
+		rec := newGaugeRecorder()
+		b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, []gaugeCall{setTo(1)}, rec.history(types.PriorityHigh, ackPendingGauge))
+		require.Equal(t, []gaugeCall{setTo(7)}, rec.history(types.PriorityHigh, maxAckPendingGauge))
+		require.Equal(t, []gaugeCall{setTo(2)}, rec.history(types.PriorityHigh, undeliveredGauge))
+		require.Equal(t, []gaugeCall{cleared}, rec.history(types.PriorityHigh, mismatchGauge),
+			"a consumer nothing was compared with has no mismatch count, not a count of zero")
+	})
+
+	t.Run("a replayer without a stream", func(t *testing.T) {
+		rec := newGaugeRecorder()
+		cfg := newTestNATSBackendConfig()
+		cfg.Metrics = rec
+		b := &natsBackend{replayer: newReplayerWithFakeConsumers(nil), config: &cfg}
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		for _, priority := range bothPriorities {
+			for gauge := range withdrawn {
+				require.Equal(t, []gaugeCall{cleared}, rec.history(priority, gauge), gauge)
+			}
+		}
+	})
+
+	t.Run("a read that is refused from the first check on", func(t *testing.T) {
+		r, observed := checkedReplayer(t, js, "GAUGE-REFUSED")
+		rec := newGaugeRecorder()
+		b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+		establish(t, r)
+
+		// No series is ever created: every check clears each gauge once and sets none.
+		for check := 1; check <= 2; check++ {
+			for range bothPriorities {
+				observed.arm(func(context.Context, func() (jetstream.Consumer, error)) (jetstream.Consumer, error) {
+					return nil, context.DeadlineExceeded
+				})
+			}
+			b.checkConsumers(t.Context(), types.ClusterA)
+
+			for _, priority := range bothPriorities {
+				for gauge := range withdrawn {
+					require.Equal(t, slices.Repeat([]gaugeCall{cleared}, check), rec.history(priority, gauge), "%s after check %d", gauge, check)
+				}
+			}
+		}
+	})
+}
+
+// TestNATSBackend_StopWithdrawsTheConsumerGaugesAfterTheLastCheck pins both halves of what Stop does to the gauges:
+// a stopped worker leaves none of its series behind,
+// and it withdraws them only once its housekeeping goroutine has returned, so a check still in flight cannot publish one afterwards.
+func TestNATSBackend_StopWithdrawsTheConsumerGaugesAfterTheLastCheck(t *testing.T) {
+	js := startNATSForTest(t)
+
+	t.Run("a stopped worker leaves no series", func(t *testing.T) {
+		r, observed := checkedReplayer(t, js, "STOPPED-GAUGES")
+		rec := newGaugeRecorder()
+		b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+		gateClosed(b)
+		holdOneDelivery(t, r)
+		seam, _, stop := startChecking(t, b)
+		observed.awaitCheck(t, "the check at start")
+		// A tick the loop takes proves the pass that made the check is over.
+		seam.tick(t, natsHousekeepingLoop, types.ClusterA)
+		require.Equal(t, reported(1, 1000, 2, 0), rec.last(types.PriorityHigh))
+		require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
+
+		stop()
+
+		require.Equal(t, withdrawn, rec.last(types.PriorityHigh))
+		require.Equal(t, withdrawn, rec.last(types.PriorityLow))
+	})
+
+	t.Run("a check in flight at Stop reports before the withdrawal", func(t *testing.T) {
+		r, observed := checkedReplayer(t, js, "LATE-GAUGES")
+		rec := newGaugeRecorder()
+		b, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+		gateClosed(b)
+		holdOneDelivery(t, r)
+		seam, clock := newTickSeam(), &checkClock{}
+		b.loopTicks, b.now = seam.ticks, clock.now
+		stop, returned := runStart(t, b)
+		observed.awaitCheck(t, "the check at start")
+
+		// The read takes the consumer's info at once and then outlasts its context:
+		// by the time it returns, the context it was given is cancelled, and a read made then would fail.
+		reading, cancelled, released := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(released) })
+		t.Cleanup(release) // registered after the join, so it runs before it
+		observed.arm(func(ctx context.Context, read func() (jetstream.Consumer, error)) (jetstream.Consumer, error) {
+			consumer, err := read()
+			close(reading)
+			<-ctx.Done()
+			close(cancelled)
+			<-released
+
+			return consumer, err
+		})
+		// Another process changes the limit, so the read that is held reports a value no earlier check did.
+		rewrite(t, js, "LATE-GAUGES", func(cfg *jetstream.ConsumerConfig) { cfg.MaxAckPending = 7 })
+		clock.advance(consumerCheckInterval)
+		seam.tick(t, natsHousekeepingLoop, types.ClusterA)
+		awaitClosed(t, reading, "the second check never began")
+
+		stop()
+		awaitClosed(t, cancelled, "Stop did not cancel the consumer read")
+
+		// Nothing fires when a withdrawal is not made, so this is one bounded wait:
+		// a worker that withdrew before it joined the check would have cleared by now.
+		select {
+		case <-returned:
+			t.Fatal("start returned while the consumer read was still held")
+		case <-time.After(100 * time.Millisecond):
+		}
+		for gauge := range withdrawn {
+			require.NotContains(t, rec.history(types.PriorityHigh, gauge), cleared, "%s was withdrawn before the check in flight had returned", gauge)
+		}
+
+		release()
+		awaitClosed(t, returned, "start did not return after the consumer read ended")
+
+		// The consumer whose read was held: its report, then the withdrawal.
+		for gauge, call := range reported(1, 7, 2, 1) {
+			calls := rec.history(types.PriorityHigh, gauge)
+			require.GreaterOrEqual(t, len(calls), 2, gauge)
+			require.Equal(t, []gaugeCall{call, cleared}, calls[len(calls)-2:], gauge)
+		}
+		// The other consumer was read with the cancelled context, so its read failed; either way it ends withdrawn.
+		require.Equal(t, withdrawn, rec.last(types.PriorityLow))
+	})
+}
+
+// TestNATSBackend_TwoWorkersOnOneCollectorShareTheConsumerSeries pins a gap that is stated and not closed.
+// The series are labelled by cluster and priority, with no label for a worker,
+// so two workers that report to one collector write the same series:
+// the worker that stops withdraws series the other still reports, until the other's next check publishes them again.
+// Nothing counts the reporters of a series; a change that does has this test to update.
+func TestNATSBackend_TwoWorkersOnOneCollectorShareTheConsumerSeries(t *testing.T) {
+	js := startNATSForTest(t)
+
+	t.Run("on one replayer both report the same values", func(t *testing.T) {
+		r, observed := checkedReplayer(t, js, "SHARED-SERIES")
+		rec := newGaugeRecorder()
+		stopping, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+		gateClosed(stopping)
+		staying, _ := checkedBackend(t, r, WithWorkerMetrics(rec))
+		holdOneDelivery(t, r)
+
+		staying.checkConsumers(t.Context(), types.ClusterA)
+		observed.awaitCheck(t, "the check of the worker that stays")
+		require.Equal(t, reported(1, 1000, 2, 0), rec.last(types.PriorityHigh))
+
+		_, _, stop := startChecking(t, stopping)
+		observed.awaitCheck(t, "the check of the worker that stops")
+		stop()
+
+		require.Equal(t, withdrawn, rec.last(types.PriorityHigh), "the stop of one worker withdraws the series of both")
+		require.Equal(t, withdrawn, rec.last(types.PriorityLow))
+
+		staying.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, reported(1, 1000, 2, 0), rec.last(types.PriorityHigh), "the other worker's next check publishes them again")
+		require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
+	})
+
+	t.Run("on two replayers the mismatch count is each one's own", func(t *testing.T) {
+		const stream = "ALTERNATING-SERIES"
+		rec := newGaugeRecorder()
+		ours := newTestReplayer(t, js, stream, stream)
+		oursBackend, _ := checkedBackend(t, ours, WithWorkerMetrics(rec))
+		theirs := newTestReplayer(t, js, stream, stream, WithMaxAckPending(7))
+		theirsBackend, _ := checkedBackend(t, theirs, WithWorkerMetrics(rec))
+		holdOneDelivery(t, ours)
+		establish(t, theirs) // written last, so its limit is the one in force
+
+		for range 2 {
+			oursBackend.checkConsumers(t.Context(), types.ClusterA)
+			require.Equal(t, reported(1, 7, 2, 1), rec.last(types.PriorityHigh))
+
+			theirsBackend.checkConsumers(t.Context(), types.ClusterA)
+			require.Equal(t, reported(1, 7, 2, 0), rec.last(types.PriorityHigh))
+		}
+	})
+}
+
+// baseCollector has the methods of types.MetricsCollector and no others.
+type baseCollector struct{ types.MetricsCollector }
+
+// A worker whose collector does not take the consumer gauges reports them to this one instead.
+var _ types.ReplayConsumerMetrics = metrics.NewNopMetrics()
+
+// TestNATSBackend_ConsumerCheckReportsToTheCollectorTheWorkerHolds pins the two ends of how the check finds its collector:
+// a collector without the gauge methods costs the check nothing, and one a client injects after construction receives the gauges.
+func TestNATSBackend_ConsumerCheckReportsToTheCollectorTheWorkerHolds(t *testing.T) {
+	js := startNATSForTest(t)
+	another := func(cfg *jetstream.ConsumerConfig) { cfg.MaxDeliver = 9 }
+	want := []checkLine{differs("MaxDeliver", "-1", "9")}
+
+	t.Run("a collector without the gauge methods", func(t *testing.T) {
+		r, _ := checkedReplayer(t, js, "BASE-COLLECTOR")
+		b, logger := checkedBackend(t, r, WithWorkerMetrics(baseCollector{metrics.NewNopMetrics()}))
+		establish(t, r)
+		rewrite(t, js, "BASE-COLLECTOR", another)
+
+		require.NotPanics(t, func() { b.checkConsumers(t.Context(), types.ClusterA) })
+
+		require.Equal(t, want, logger.logged())
+	})
+
+	t.Run("a collector injected after construction", func(t *testing.T) {
+		r, _ := checkedReplayer(t, js, "INJECTED-COLLECTOR")
+		logger, rec := newCheckLogger(), newGaugeRecorder()
+		w := NewNATSWorker(r, succeed, WithWorkerLogger(logger))
+		w.SetMetrics(rec)
+		b, ok := w.backend.(*natsBackend)
+		require.True(t, ok)
+		establish(t, r)
+		rewrite(t, js, "INJECTED-COLLECTOR", another)
+
+		b.checkConsumers(t.Context(), types.ClusterA)
+
+		require.Equal(t, want, logger.logged())
+		require.Equal(t, reported(0, 1000, 0, 1), rec.last(types.PriorityHigh))
+		require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
 	})
 }

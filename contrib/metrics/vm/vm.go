@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	"github.com/VictoriaMetrics/metrics"
@@ -151,7 +152,8 @@ func WithMetricsSet(set *metrics.Set) Option {
 
 // Collector implements types.MetricsCollector using VictoriaMetrics.
 //
-// All metrics are pre-created at initialization time for optimal performance.
+// Metrics are pre-created at initialization time for optimal performance,
+// except the series a recorder creates on first use, the replay consumer gauges among them.
 // Thread-safe for concurrent use.
 type Collector struct {
 	set             *metrics.Set
@@ -266,12 +268,21 @@ type Collector struct {
 
 	// Cluster event dispatcher drops (optional types.ClusterEventMetrics)
 	clusterEventsDropped *metrics.Counter
+
+	// Replay consumer gauges (optional types.ReplayConsumerMetrics).
+	// A series of these is exported only while a worker holds a value for it,
+	// so it is registered by its first value and not in New.
+	// consumerGauges holds, by series name, the cell each exported series reads its value from.
+	// consumerMu guards it and makes each publication and each removal one step with respect to the others.
+	consumerMu     sync.Mutex
+	consumerGauges map[string]*atomic.Int64
 }
 
 // New creates a new VictoriaMetrics-based metrics collector.
 //
 // The collector creates its own metrics.Set and registers it globally.
-// All metrics are pre-created at initialization for optimal performance.
+// Metrics are pre-created at initialization for optimal performance,
+// except the series a recorder creates on first use, the replay consumer gauges among them.
 //
 // Parameters:
 //   - opts: Configuration options (e.g., WithPrefix)
@@ -287,8 +298,9 @@ type Collector struct {
 //	)
 func New(opts ...Option) *Collector {
 	c := &Collector{
-		prefix:       "helix",
-		clusterNames: types.DefaultClusterNames(),
+		prefix:         "helix",
+		clusterNames:   types.DefaultClusterNames(),
+		consumerGauges: make(map[string]*atomic.Int64),
 	}
 
 	for _, opt := range opts {
@@ -763,6 +775,103 @@ func (c *Collector) IncReplayTermFailed(cluster types.ClusterID) {
 // types.ReplayStreamMetrics interface.
 func (c *Collector) AddReplayEvicted(n int) {
 	c.set.GetOrCreateCounter(c.prefix + "_replay_evicted_total").Add(n)
+}
+
+// ----------------------
+// Replay consumer (optional types.ReplayConsumerMetrics)
+// ----------------------
+
+// SetReplayConsumerAckPending sets the gauge of messages a consumer has delivered that nothing has acknowledged yet.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) SetReplayConsumerAckPending(cluster types.ClusterID, priority types.PriorityLevel, pending int) {
+	c.setConsumerGauge("ack_pending", cluster, priority, pending)
+}
+
+// ClearReplayConsumerAckPending removes that gauge's series for the consumer.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) ClearReplayConsumerAckPending(cluster types.ClusterID, priority types.PriorityLevel) {
+	c.clearConsumerGauge("ack_pending", cluster, priority)
+}
+
+// SetReplayConsumerMaxAckPending sets the gauge of a consumer's limit on unacknowledged deliveries, as the server holds it.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) SetReplayConsumerMaxAckPending(cluster types.ClusterID, priority types.PriorityLevel, limit int) {
+	c.setConsumerGauge("max_ack_pending", cluster, priority, limit)
+}
+
+// ClearReplayConsumerMaxAckPending removes that gauge's series for the consumer.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) ClearReplayConsumerMaxAckPending(cluster types.ClusterID, priority types.PriorityLevel) {
+	c.clearConsumerGauge("max_ack_pending", cluster, priority)
+}
+
+// SetReplayConsumerUndelivered sets the gauge of messages waiting for a consumer that it has not delivered yet.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) SetReplayConsumerUndelivered(cluster types.ClusterID, priority types.PriorityLevel, undelivered int) {
+	c.setConsumerGauge("undelivered", cluster, priority, undelivered)
+}
+
+// ClearReplayConsumerUndelivered removes that gauge's series for the consumer.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) ClearReplayConsumerUndelivered(cluster types.ClusterID, priority types.PriorityLevel) {
+	c.clearConsumerGauge("undelivered", cluster, priority)
+}
+
+// SetReplayConsumerConfigMismatch sets the gauge of consumer settings that differ from the reporting process's configuration.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) SetReplayConsumerConfigMismatch(cluster types.ClusterID, priority types.PriorityLevel, fields int) {
+	c.setConsumerGauge("config_mismatch", cluster, priority, fields)
+}
+
+// ClearReplayConsumerConfigMismatch removes that gauge's series for the consumer.
+// Part of the optional types.ReplayConsumerMetrics interface.
+func (c *Collector) ClearReplayConsumerConfigMismatch(cluster types.ClusterID, priority types.PriorityLevel) {
+	c.clearConsumerGauge("config_mismatch", cluster, priority)
+}
+
+// consumerGaugeName returns the series name of one consumer gauge.
+func (c *Collector) consumerGaugeName(gauge string, cluster types.ClusterID, priority types.PriorityLevel) string {
+	label := "low"
+	if priority == types.PriorityHigh {
+		label = "high"
+	}
+
+	return fmt.Sprintf(`%s_replay_consumer_%s{cluster="%s",priority="%s"}`,
+		c.prefix, gauge, c.clusterNames.Name(cluster), label)
+}
+
+// setConsumerGauge exports value as the series of one consumer gauge, and creates the series if it is not exported.
+// A new series is registered with a function that reads a cell already holding the value,
+// so no scrape exports the series before its value: registering a plain gauge and setting it afterwards would export a zero in between.
+// The function reads only its own cell.
+// A scrape calls it without a lock and can call it after the series was removed,
+// so it must not look anything up by name.
+func (c *Collector) setConsumerGauge(gauge string, cluster types.ClusterID, priority types.PriorityLevel, value int) {
+	name := c.consumerGaugeName(gauge, cluster, priority)
+
+	c.consumerMu.Lock()
+	defer c.consumerMu.Unlock()
+	if cell, exported := c.consumerGauges[name]; exported {
+		cell.Store(int64(value))
+
+		return
+	}
+	cell := new(atomic.Int64)
+	cell.Store(int64(value))
+	c.consumerGauges[name] = cell
+	c.set.GetOrCreateGauge(name, func() float64 { return float64(cell.Load()) })
+}
+
+// clearConsumerGauge removes the series of one consumer gauge, and does nothing for a series that is not exported.
+// The cell is dropped and never reused or zeroed: a scrape in progress can still read it,
+// and the next value for the series gets a cell and a registration of its own.
+func (c *Collector) clearConsumerGauge(gauge string, cluster types.ClusterID, priority types.PriorityLevel) {
+	name := c.consumerGaugeName(gauge, cluster, priority)
+
+	c.consumerMu.Lock()
+	defer c.consumerMu.Unlock()
+	c.set.UnregisterMetric(name)
+	delete(c.consumerGauges, name)
 }
 
 // ----------------------

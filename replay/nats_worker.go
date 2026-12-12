@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,7 +20,7 @@ const depthRefreshInterval = time.Second
 // consumerCheckInterval is how long a NATS worker leaves between two checks of a cluster's consumers,
 // measured from the start of one check to the start of the next.
 // The check runs on the housekeeping pass that first finds the interval elapsed, so a slow pass makes it later.
-// docs/replay-system.md and the changelog quote the value.
+// docs/replay-system.md, the changelog and the Godoc of types.ReplayConsumerMetrics quote the value.
 const consumerCheckInterval = 30 * time.Second
 
 // The log lines of the consumer check.
@@ -229,11 +230,16 @@ func (b *natsBackend) start(cluster types.ClusterID) {
 
 	// The housekeeping goroutine is cancelled first and joined second,
 	// so nothing this function launched is still running when it returns.
+	// The consumer gauges are withdrawn third: a check in flight at Stop has reported by then,
+	// so nothing publishes a series of this worker after its withdrawal.
 	var housekeeping sync.WaitGroup
 	housekeeping.Go(func() { b.housekeep(base, cluster) })
 	defer func() {
 		cancelBase()
 		housekeeping.Wait()
+		for _, priority := range workerPriorities {
+			b.reportConsumer(cluster, priority, consumerCheck{})
+		}
 	}()
 
 	// The lease loop is stopped only here, after the fetch loop below has returned and settled what it held,
@@ -443,17 +449,21 @@ func (b *natsBackend) clock() time.Time {
 	return time.Now()
 }
 
+// workerPriorities is the priorities a worker has a consumer for in each cluster, in the order a check reads them.
+var workerPriorities = [...]types.PriorityLevel{types.PriorityHigh, types.PriorityLow}
+
 // checkConsumers reads the cluster's two consumers from the server, each read under its own deadline,
+// reports what each read returned to the consumer gauges,
 // and logs at Error every setting one of them holds with another value than this process would write to it.
-// It reports and repairs nothing:
+// It repairs nothing:
 // it writes to no consumer, so a difference is logged again by every check until an operator removes it.
 // A read that fails is logged at Debug, and the consumer is read again by the next check.
 // checkConsumer says which consumers are compared.
 func (b *natsBackend) checkConsumers(ctx context.Context, cluster types.ClusterID) {
-	for _, priority := range []types.PriorityLevel{types.PriorityHigh, types.PriorityLow} {
+	for _, priority := range workerPriorities {
 		name, filterSubject := b.replayer.workerConsumer(cluster, priority)
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		differing, err := b.replayer.checkConsumer(readCtx, name, filterSubject)
+		check, err := b.replayer.checkConsumer(readCtx, name, filterSubject)
 		cancel()
 		if err != nil {
 			b.config.Logger.Debug(consumerReadFailedLog,
@@ -461,10 +471,10 @@ func (b *natsBackend) checkConsumers(ctx context.Context, cluster types.ClusterI
 				"consumer", name,
 				"error", err.Error(),
 			)
-
-			continue
 		}
-		for _, setting := range differing {
+		// After a read that failed the check is the zero value, which withdraws the gauges and names no setting.
+		b.reportConsumer(cluster, priority, check)
+		for _, setting := range check.differing {
 			b.config.Logger.Error(consumerSettingDiffersLog,
 				"cluster", b.clusterName(cluster),
 				"consumer", name,
@@ -474,6 +484,39 @@ func (b *natsBackend) checkConsumers(ctx context.Context, cluster types.ClusterI
 			)
 		}
 	}
+}
+
+// reportConsumer brings the four gauges of one consumer in line with what a check found:
+// a gauge is set to a value the check produced and cleared when the check produced none,
+// so a series is exported only while the worker's latest check of that consumer produced its number.
+// The zero check clears all four, which is also how a worker that stops withdraws them.
+// A consumer that was read and not compared keeps the three numbers the server returned and loses its mismatch count:
+// a count of zero would say that the settings agree.
+func (b *natsBackend) reportConsumer(cluster types.ClusterID, priority types.PriorityLevel, check consumerCheck) {
+	gauges := b.config.consumerMetrics()
+	if check.info == nil {
+		gauges.ClearReplayConsumerAckPending(cluster, priority)
+		gauges.ClearReplayConsumerMaxAckPending(cluster, priority)
+		gauges.ClearReplayConsumerUndelivered(cluster, priority)
+		gauges.ClearReplayConsumerConfigMismatch(cluster, priority)
+
+		return
+	}
+	gauges.SetReplayConsumerAckPending(cluster, priority, check.info.NumAckPending)
+	// The limit the server holds, which another process may have written, and not this process's own setting.
+	gauges.SetReplayConsumerMaxAckPending(cluster, priority, check.info.Config.MaxAckPending)
+	gauges.SetReplayConsumerUndelivered(cluster, priority, undeliveredCount(check.info.NumPending))
+	if check.compared {
+		gauges.SetReplayConsumerConfigMismatch(cluster, priority, len(check.differing))
+	} else {
+		gauges.ClearReplayConsumerConfigMismatch(cluster, priority)
+	}
+}
+
+// undeliveredCount converts a consumer's count of messages it has not delivered, which the server sends unsigned.
+// A count past the largest int is reported as the largest int and not as a negative number.
+func undeliveredCount(pending uint64) int {
+	return int(min(pending, math.MaxInt)) //nolint:gosec // clamped before conversion
 }
 
 // ticker returns the channel a background loop waits on between passes and the function that releases it:

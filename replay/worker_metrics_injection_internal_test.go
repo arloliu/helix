@@ -18,7 +18,7 @@ func newOptionalCollector() *optionalCollector {
 
 // TestWorker_SetMetricsReachesTheOptionalRecorders pins that a collector injected after construction,
 // which is how a client hands its collector to a worker it was given,
-// receives the optional backlog and stream series as well as the base ones.
+// receives the optional backlog, stream and consumer series as well as the base ones.
 func TestWorker_SetMetricsReachesTheOptionalRecorders(t *testing.T) {
 	builders := map[string]func() *Worker{
 		"memory": func() *Worker { return NewMemoryWorker(NewMemoryReplayer(), succeed) },
@@ -37,6 +37,7 @@ func TestWorker_SetMetricsReachesTheOptionalRecorders(t *testing.T) {
 			require.Same(t, injected, w.Metrics(), "the base collector")
 			require.Same(t, injected, w.config.backlogMetrics(), "the backlog recorder")
 			require.Same(t, injected, w.config.streamMetrics(), "the stream recorder")
+			require.Same(t, injected, w.config.consumerMetrics(), "the consumer recorder")
 			require.True(t, w.MetricsConfigured(), "the first injection stands against a later one")
 		})
 	}
@@ -52,6 +53,7 @@ func TestWorker_SetMetricsKeepsACollectorGivenAtConstruction(t *testing.T) {
 	require.Same(t, given, w.Metrics(), "the base collector")
 	require.Same(t, given, w.config.backlogMetrics(), "the backlog recorder")
 	require.Same(t, given, w.config.streamMetrics(), "the stream recorder")
+	require.Same(t, given, w.config.consumerMetrics(), "the consumer recorder")
 }
 
 // TestWorker_SetMetricsChangesNothingOnceStarted pins the boundary of injection:
@@ -75,6 +77,7 @@ func TestWorker_SetMetricsChangesNothingOnceStarted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := NewMemoryWorker(NewMemoryReplayer(), succeed)
 			base, backlog, stream := w.Metrics(), w.config.backlogMetrics(), w.config.streamMetrics()
+			consumer := w.config.consumerMetrics()
 			enter(t, w)
 
 			w.SetMetrics(newOptionalCollector())
@@ -82,6 +85,7 @@ func TestWorker_SetMetricsChangesNothingOnceStarted(t *testing.T) {
 			require.Same(t, base, w.Metrics(), "the base collector")
 			require.Same(t, backlog, w.config.backlogMetrics(), "the backlog recorder")
 			require.Same(t, stream, w.config.streamMetrics(), "the stream recorder")
+			require.Same(t, consumer, w.config.consumerMetrics(), "the consumer recorder")
 			require.False(t, w.MetricsConfigured(), "a refused injection must not count as a configured collector")
 		})
 	}

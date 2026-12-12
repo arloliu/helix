@@ -1100,6 +1100,58 @@ Collectors implementing `types.ReplayBacklogMetrics` also receive
 recently taken for execution measured from its write timestamp, and the
 per-reason drop counter described above.
 
+Collectors implementing `types.ReplayConsumerMetrics` also receive four gauges from the NATS worker,
+one series per cluster and priority (`high`, `low`):
+
+- `{prefix}_replay_consumer_ack_pending{cluster,priority}`:
+  messages the consumer has delivered that no process has acknowledged yet.
+- `{prefix}_replay_consumer_max_ack_pending{cluster,priority}`:
+  the limit on that count as the server holds it.
+  It is the value of the process that wrote the consumer last.
+- `{prefix}_replay_consumer_undelivered{cluster,priority}`:
+  messages waiting for the consumer that it has not delivered to any process yet.
+- `{prefix}_replay_consumer_config_mismatch{cluster,priority}`:
+  how many of the consumer settings a worker depends on differ on the server from this process's configuration, 0 to 5
+  (see [One Configuration per Stream](#11-one-configuration-per-stream)).
+
+The worker reads its consumers when it starts and then every 30 seconds, so the gauges are no fresher than that.
+The read needs permission to request consumer info on the stream.
+Without that permission each read waits its full 5 seconds, so a check takes 10 seconds per cluster,
+that cluster's `{prefix}_replay_queue_depth` gauge is not refreshed during it,
+and the NATS client reports a permissions violation for each request.
+A process that is denied the read exports none of the four series.
+
+A series is exported only while the latest read produced its value.
+It is absent after a failed read, for a consumer that does not exist, and after `Worker.Stop`,
+unless another worker in the process reports to the same collector:
+that worker publishes the series again at its next read.
+A withdrawal takes effect for scrapes that begin after it; a scrape already in progress can still export the series.
+The mismatch series is also absent while this process has not written its own configuration to the consumer,
+which is the case until its first fetch from that consumer.
+When that stops being the case later, the mismatch series is withdrawn at the next read and can hold its last value until then.
+Absent means unknown, not zero.
+One failed read withdraws all four series of a consumer until the next read, 30 seconds later,
+so a rule on these series should tolerate a gap of at least that long,
+and an absence that lasts is itself the sign of a read that keeps failing.
+
+Every process on the stream reports the same consumer.
+Aggregate the pending count, the limit or the undelivered count across processes with `max by (cluster, priority)`, never with `sum`.
+To compare the pending count with the limit, compare the two series of one process first and aggregate the result:
+after a change of the limit the two maxima can come from different processes.
+The mismatch count is relative to the process that reports it,
+so two processes can report different numbers for one consumer.
+When comparing the pending count with the limit, require a positive limit:
+a value that is not positive means the server applies none.
+
+A consumer is at its pending limit with messages waiting behind it when, in the series of one process,
+the limit is positive, the pending count is at or over the limit, and the undelivered count is above zero.
+Evaluate that within one process first, then aggregate the result across processes with `max by (cluster, priority)`.
+The three series are updated by separate calls and only at each read,
+so a scrape can pair values of two reads: treat the result as an approximation.
+
+An undelivered count above the largest value the gauge can carry is reported as that largest value.
+The number of waiting pull requests is not exported.
+
 For NATS you can also inspect the stream directly:
 
 ```bash
@@ -1441,6 +1493,9 @@ replay consumer setting differs from this worker's configuration
 
 `expected` is the value this process would write and `found` the value on the server.
 The line does not say which process wrote that value.
+A collector that implements `types.ReplayConsumerMetrics` also receives the number of those lines for each consumer,
+as `{prefix}_replay_consumer_config_mismatch{cluster,priority}`;
+[Monitor Replay Queue Depth](#5-monitor-replay-queue-depth) describes that gauge and the three beside it.
 The check never writes to a consumer,
 so the line is logged again by every check until a process writes the consumer again.
 To repair a difference, bring the settings of every process in line,
@@ -1448,7 +1503,7 @@ then restart a worker process that carries the intended configuration:
 its first fetch from each consumer writes it.
 During a rolling change of one of these settings, the processes still on the old value log until they are restarted.
 
-What the check does not report:
+What the check does not report, in its log line or in the mismatch gauge:
 
 - A worker compares only a consumer that its own process has written and still holds.
   The check at start normally compares nothing, because the worker has not fetched yet,
@@ -1491,7 +1546,7 @@ Restarting the process does not help: the first fetch after the restart is the s
 A process that was already fetching keeps working until it next has to write the consumer:
 after a restart, after the consumer was reported gone, or when a worker with the retained policy is built in that process.
 So the failure can appear long after the change.
-The line the consumer check logs does not report it.
+Neither the line the consumer check logs nor the mismatch gauge reports it.
 To recover, delete the consumer and let a worker create it again;
 [Messages Stay in the Stream and Are Never Delivered](#messages-stay-in-the-stream-and-are-never-delivered) says what deleting a consumer does.
 
@@ -1531,20 +1586,23 @@ The usual cause is another process on the stream that runs with other settings:
 a different retry policy, an earlier release, or a caller of `DequeueByPriority` that builds no worker.
 A consumer edited by hand produces the same line.
 The worker changes nothing about it.
+The same check sets `{prefix}_replay_consumer_config_mismatch{cluster,priority}` to the number of settings it logged for the consumer,
+on a collector that implements `types.ReplayConsumerMetrics`
+(see [Monitor Replay Queue Depth](#5-monitor-replay-queue-depth)).
 
 1. **Find the processes that run with another value** and bring their settings in line.
    [One Configuration per Stream](#11-one-configuration-per-stream) lists the option behind each consumer setting.
    The line does not name the process that wrote the value.
 
 2. **Restart a worker process that carries the intended configuration.**
-   Its first fetch from each consumer writes it, and the line stops.
+   Its first fetch from each consumer writes it, and from the next check on the line stops and the mismatch gauge is 0.
    Until a process writes the consumer again the value found stays in force, also for the process that reported it.
 
 3. **When the setting is `MaxDeliver`, look for messages the server no longer delivers.**
    A finite value found under `RetryWhileRetained`, or one lower than the expected value under `RetryBounded`, can have left some.
    The next entry says how to tell and what brings them back.
 
-A worker that logs no such line has not shown that the stream is uniform:
+A worker that logs no such line, or reports a mismatch gauge of 0, has not shown that the stream is uniform:
 [One Configuration per Stream](#11-one-configuration-per-stream) lists what the check does not report.
 
 ### Messages Stay in the Stream and Are Never Delivered

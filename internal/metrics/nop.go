@@ -274,3 +274,37 @@ func (m *NopMetrics) IncReplayWorkerDropped(_ types.ClusterID, _ string) {}
 // Compile-time assertion that NopMetrics implements the optional
 // types.ReplayBacklogMetrics interface so embedders pick up no-op coverage.
 var _ types.ReplayBacklogMetrics = (*NopMetrics)(nil)
+
+// ----------------------
+// Replay consumer (optional types.ReplayConsumerMetrics)
+// ----------------------
+
+// SetReplayConsumerAckPending discards the metric.
+func (m *NopMetrics) SetReplayConsumerAckPending(_ types.ClusterID, _ types.PriorityLevel, _ int) {}
+
+// ClearReplayConsumerAckPending discards the metric.
+func (m *NopMetrics) ClearReplayConsumerAckPending(_ types.ClusterID, _ types.PriorityLevel) {}
+
+// SetReplayConsumerMaxAckPending discards the metric.
+func (m *NopMetrics) SetReplayConsumerMaxAckPending(_ types.ClusterID, _ types.PriorityLevel, _ int) {
+}
+
+// ClearReplayConsumerMaxAckPending discards the metric.
+func (m *NopMetrics) ClearReplayConsumerMaxAckPending(_ types.ClusterID, _ types.PriorityLevel) {}
+
+// SetReplayConsumerUndelivered discards the metric.
+func (m *NopMetrics) SetReplayConsumerUndelivered(_ types.ClusterID, _ types.PriorityLevel, _ int) {}
+
+// ClearReplayConsumerUndelivered discards the metric.
+func (m *NopMetrics) ClearReplayConsumerUndelivered(_ types.ClusterID, _ types.PriorityLevel) {}
+
+// SetReplayConsumerConfigMismatch discards the metric.
+func (m *NopMetrics) SetReplayConsumerConfigMismatch(_ types.ClusterID, _ types.PriorityLevel, _ int) {
+}
+
+// ClearReplayConsumerConfigMismatch discards the metric.
+func (m *NopMetrics) ClearReplayConsumerConfigMismatch(_ types.ClusterID, _ types.PriorityLevel) {}
+
+// Compile-time assertion that NopMetrics satisfies the optional types.ReplayConsumerMetrics interface,
+// so embedders pick up no-op coverage.
+var _ types.ReplayConsumerMetrics = (*NopMetrics)(nil)
