@@ -167,9 +167,10 @@ type NATSReplayer struct {
 	// accepted; the worker's eviction watch swaps it to zero once a poll.
 	settled atomic.Uint64
 
-	// redeliveryBackoff is set by a worker running RetryWhileRetained before
-	// it starts: consumers created afterwards allow unlimited deliveries and
-	// use this server-side redelivery schedule for unacknowledged messages.
+	// redeliveryBackoff is set when a worker running RetryWhileRetained is built.
+	// Every consumer the replayer writes from then on allows unlimited deliveries
+	// and uses this server-side redelivery schedule for unacknowledged messages.
+	// That includes a consumer it created earlier, which it writes again at the next fetch from it.
 	redeliveryBackoff []time.Duration
 }
 
@@ -724,6 +725,25 @@ func (n *NATSReplayer) getOrCreateConsumer(
 		return consumer, nil
 	}
 
+	cfg, err := n.consumerConfig(consumerName, filterSubject)
+	if err != nil {
+		return nil, err
+	}
+	consumer, err = n.stream.CreateOrUpdateConsumer(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("helix: failed to create consumer: %w", err)
+	}
+
+	n.consumers[consumerName] = consumer
+
+	return consumer, nil
+}
+
+// consumerConfig returns the configuration this replayer writes to the durable consumerName as things stand now.
+// It is a whole configuration, not a change to one,
+// and it depends on whether a worker has installed a redelivery schedule.
+// The caller holds mu, which guards that schedule.
+func (n *NATSReplayer) consumerConfig(consumerName, filterSubject string) (jetstream.ConsumerConfig, error) {
 	consumerConfig := jetstream.ConsumerConfig{
 		Name:            consumerName,
 		Durable:         consumerName,
@@ -748,17 +768,10 @@ func (n *NATSReplayer) getOrCreateConsumer(
 		// would retry a poison message for the stream's whole MaxAge
 		// without ever calling OnDrop, so refuse the consumer instead of
 		// creating that one.
-		return nil, optionErrPositiveInt(natsReplayerComponent, "WithMaxDeliver")
+		return jetstream.ConsumerConfig{}, optionErrPositiveInt(natsReplayerComponent, "WithMaxDeliver")
 	}
 
-	consumer, err := n.stream.CreateOrUpdateConsumer(ctx, consumerConfig)
-	if err != nil {
-		return nil, fmt.Errorf("helix: failed to create consumer: %w", err)
-	}
-
-	n.consumers[consumerName] = consumer
-
-	return consumer, nil
+	return consumerConfig, nil
 }
 
 // cappedBatch returns how many messages a pull may ask for when its caller wants batchSize.
@@ -1570,13 +1583,17 @@ func (n *NATSReplayer) PendingByCluster(ctx context.Context, cluster types.Clust
 	return msgsToInt(total)
 }
 
-// enableRetainedDelivery makes every consumer created from now on allow
-// unlimited deliveries and use backoff as its redelivery schedule for
-// unacknowledged messages.
-// A worker running RetryWhileRetained calls it before Start.
+// enableRetainedDelivery makes every consumer this replayer writes from now on allow unlimited deliveries
+// and use backoff as its redelivery schedule for unacknowledged messages.
+// It also drops the cached consumer handles,
+// so a consumer the replayer created earlier is written again at the next fetch from it
+// and does not keep the delivery limit or the schedule it was created with.
+// A worker running RetryWhileRetained calls it when it is built, whether or not it is ever started.
 func (n *NATSReplayer) enableRetainedDelivery(backoff []time.Duration) {
 	n.mu.Lock()
 	n.redeliveryBackoff = backoff
+	// After Close the cache is nil, and clearing it leaves it nil.
+	clear(n.consumers)
 	n.mu.Unlock()
 }
 

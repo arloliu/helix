@@ -98,3 +98,13 @@
 * **Update**: [NATS worker loop](/replay/nats-worker-loop.md) and [Replay argument encoding](/replay/argument-encoding.md)
   refresh the `replay/nats.go` digest only;
   the edit is the closed flag and where it is read, which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) adds what a consumer write carries and when it happens:
+  `consumerConfig` builds a complete configuration from the replayer's local state,
+  a replayer writes a durable only on a cache miss,
+  and building a `RetryWhileRetained` worker now empties the cache,
+  so a consumer created earlier is written again at the next fetch from it,
+  with unlimited deliveries and the schedule of the worker built last.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) points at `consumerConfig` for the consumer's request limit,
+  and refreshes the `replay/nats.go` and `replay/validation.go` digests.
+  [Replay argument encoding](/replay/argument-encoding.md) refreshes the same two digests only;
+  the edit is the consumer configuration and the retained-delivery hook, which that entry does not describe.
