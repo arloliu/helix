@@ -72,7 +72,7 @@ func TestEvictionLedger_ReportsPurges(t *testing.T) {
 
 // parkedStream blocks Info until the context ends.
 type parkedStream struct {
-	jetstream.Stream
+	consumerlessStream
 	entered chan struct{}
 }
 

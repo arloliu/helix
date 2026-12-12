@@ -626,6 +626,16 @@ A worker decides what happens after a replay attempt fails.
 Both backends offer two policies, selected with `WithRetryPolicy`;
 `RetryWhileRetained` is the default.
 
+On NATS the policy belongs to the stream, not to one worker.
+Every process on a stream shares the same durable consumers, and the policy decides the delivery limit they carry,
+so every worker on a stream must run the same policy
+(see [One Configuration per Stream](#11-one-configuration-per-stream)).
+Changing the policy, or changing `WithMaxDeliver` under `RetryBounded`, is not a rolling change:
+stop every worker on the stream first.
+A switch from `RetryWhileRetained` to `RetryBounded` also strands every message whose delivery count is already at or over the new limit,
+unless the consumers are deleted before the workers start again
+(see [Messages Stay in the Stream and Are Never Delivered](#messages-stay-in-the-stream-and-are-never-delivered)).
+
 ### `RetryBounded`
 
 Every failed attempt consumes one unit of a fixed budget:
@@ -657,7 +667,7 @@ starting at `RetryDelay` and capped by `MaxRetryDelay`:
 | Backend | Retained until | What holds the payload |
 |---------|----------------|------------------------|
 | Memory | `WithRetryWindow` elapses (default 24 h) | Its capacity slot, held from dequeue until success or drop |
-| NATS | The stream's `MaxAge` elapses | The stream; the consumer is created with unlimited deliveries and every failed attempt is a delayed `Nak` |
+| NATS | The stream's `MaxAge` elapses | The stream; the worker's consumers carry unlimited deliveries and every failed attempt is a delayed `Nak` |
 
 Each failed attempt is classified into a **disposition** by a
 `ReplayClassifier` (`DefaultReplayClassifier` unless `WithReplayClassifier`
@@ -899,10 +909,10 @@ client-side timestamp, so storing one of them is correct.
 | `WithReplicas(n)` | 1 | Replication factor (use 3 for production) |
 | `WithPublishTimeout(d)` | 5s | Publish timeout |
 | `WithDuplicateWindow(d)` | server default (2m) | How long the stream remembers a message id, see [Message ids](#message-ids) |
-| `WithMaxAckPending(n)` | 1000 | Max unacked messages per consumer (backpressure) |
+| `WithMaxAckPending(n)` | 1000 | Max unacked messages per consumer (backpressure). Set the same value in every process that shares the stream, see below |
 | `WithMaxRequestBatch(n)` | 100 | Max batch size per pull request. `Dequeue`, `DequeueByPriority` and a worker's fetches ask for at most this many messages. Set the same value in every process that shares the stream, see below |
 | `WithAckWait(d)` | 30s | Time before an unacknowledged message is redelivered. A worker keeps what it has fetched marked in progress, so this need not cover the time a batch takes; 2s or more is recommended for a worker. Set the same value in every process that shares the stream, see below |
-| `WithMaxDeliver(n)` | 5 | Max delivery attempts before dropping message (`RetryBounded` only; `RetryWhileRetained` sets the consumer to unlimited deliveries) |
+| `WithMaxDeliver(n)` | 5 | Max delivery attempts before a message is dropped under `RetryBounded`. A `RetryWhileRetained` worker makes the replayer write its consumers with unlimited deliveries instead; until one is built on the replayer, the value is the limit of every consumer it writes. Set the same value in every process that shares the stream, see below |
 | `WithOnCorruptMessage(fn)` | nil | Callback invoked with the decode error when a message that cannot be decoded is terminated. A worker calls it inside the fetch, before the batch is handed over, so a callback that blocks delays the whole batch and can let its messages be redelivered |
 
 Every process that shares a stream must set the same `WithMaxRequestBatch`.
@@ -916,6 +926,11 @@ Every process that shares a stream must set the same `WithAckWait` as well.
 The server applies the `AckWait` stored on the shared consumers,
 while each worker spaces its in-progress marks for its own value.
 A worker whose value is three times the stored one or more renews its marks too late to keep what it holds.
+
+`WithMaxAckPending` and `WithMaxDeliver` are written to the same shared consumers,
+and so are the retry policy and a worker's `WithMaxRetryDelay`.
+[One Configuration per Stream](#11-one-configuration-per-stream) lists the settings that must agree
+and says what a worker logs when they do not.
 
 A NATS worker does not need `AckWait` to cover the time a batch takes.
 When a fetched batch is handed to the worker, every message of it is marked in progress,
@@ -942,8 +957,8 @@ so for those `AckWait` must exceed the time the caller takes to settle a message
 | `WithBatchSize(n)` | 100 | Messages per dequeue (NATS only). Must not exceed the replayer's `WithMaxRequestBatch`, see [Replay Worker](#replay-worker-consumer) |
 | `WithPollInterval(d)` | 100ms | Pause before a worker looks again after it found nothing to replay, and between two checks of a closed gate. A NATS worker has by then had a 250ms fetch on each priority queue come back empty; it pauses this long after a failed fetch too |
 | `WithRetryDelay(d)` | 100ms | Base retry delay; doubles after every failed attempt |
-| `WithMaxRetryDelay(d)` | 30s | Maximum retry delay |
-| `WithRetryPolicy(p)` | `RetryWhileRetained` | `RetryWhileRetained` or `RetryBounded`, see [Retry Policies](#retry-policies) |
+| `WithMaxRetryDelay(d)` | 30s | Maximum retry delay. On NATS under `RetryWhileRetained` it also caps the redelivery schedule written to the shared consumers, so set the same value in every such worker on the stream, see [One Configuration per Stream](#11-one-configuration-per-stream) |
+| `WithRetryPolicy(p)` | `RetryWhileRetained` | `RetryWhileRetained` or `RetryBounded`, see [Retry Policies](#retry-policies). On NATS, one policy per stream |
 | `WithRetryWindow(d)` | 24h | **Memory only.** How long `RetryWhileRetained` keeps retrying a payload |
 | `WithReplayClassifier(fn)` | `DefaultReplayClassifier` | Maps an execution error to a `ReplayDisposition` under `RetryWhileRetained` |
 | `WithExecuteTimeout(d)` | 30s | Timeout per replay execution |
@@ -1077,7 +1092,9 @@ and the NATS worker reads undelivered plus unacknowledged messages per cluster f
 The NATS worker's read runs on its own schedule, apart from fetching and replaying,
 so a closed gate, a fetched batch that is held and a slow attempt do not hold it up.
 Once a second is the schedule of the reads, not a promise about the gauge:
-the gauge changes only when a read succeeds, and a read that takes longer than a second delays the next one.
+the gauge changes only when a read succeeds, and a read that takes longer than a second delays the next one,
+as does the check of the cluster's consumers that the worker runs between two reads every 30 seconds
+(see [One Configuration per Stream](#11-one-configuration-per-stream)).
 Collectors implementing `types.ReplayBacklogMetrics` also receive
 `{prefix}_replay_oldest_age_seconds{cluster}`, the age of the payload most
 recently taken for execution measured from its write timestamp, and the
@@ -1225,6 +1242,12 @@ Building such a worker on the same replayer afterwards makes the replayer write 
 at the next fetch from it,
 with unlimited deliveries and that worker's redelivery schedule.
 Until that fetch the consumer keeps the earlier limit.
+
+Every process on the stream shares those consumers,
+and a process that consumes manually and builds no such worker writes them with a finite delivery limit.
+It must not share a stream with `RetryWhileRetained` workers:
+the server stops delivering their messages at that limit
+(see [Messages Stay in the Stream and Are Never Delivered](#messages-stay-in-the-stream-and-are-never-delivered)).
 
 ---
 
@@ -1384,6 +1407,94 @@ drained, or the old cluster's missing writes land on the new one.
 A payload whose target is neither `A` nor `B` is rejected at enqueue and,
 on NATS, terminated at decode like a corrupt message.
 
+### 11. One Configuration per Stream
+
+A NATS worker fetches from four durable consumers, `helix-worker-{high,low}-{A,B}`,
+and every process on the stream shares them.
+A process writes a consumer whole: at its first fetch from it after start,
+at a fetch after the server reported the consumer gone,
+and at the first fetch after a `RetryWhileRetained` worker was built on its replayer.
+The configuration in force is the one written last, whichever process wrote it.
+So six settings must be the same in every process that shares a stream:
+
+| Setting | Consumer setting it decides | While another value is in force |
+|---------|-----------------------------|---------------------------------|
+| `WithRetryPolicy` | `MaxDeliver`: unlimited under `RetryWhileRetained`, `WithMaxDeliver` under `RetryBounded`; and whether the consumer has a `BackOff` schedule | See the `MaxDeliver` row |
+| `WithMaxDeliver` | `MaxDeliver` under `RetryBounded` | A finite limit under a `RetryWhileRetained` worker: the server stops delivering a message that has used that many deliveries, and no `OnDrop` runs. A limit lower than a `RetryBounded` worker's own: the worker asks for a retry the server never delivers, and no `OnDrop` runs. Writing the right value back does not bring those messages back, see [Messages Stay in the Stream and Are Never Delivered](#messages-stay-in-the-stream-and-are-never-delivered) |
+| `WithMaxRetryDelay` (worker, `RetryWhileRetained`) | `BackOff`, with `WithAckWait` as its first step | Unsettled messages are redelivered on the schedule in force, not on the one this worker would have written |
+| `WithAckWait` | `AckWait` | See [NATSReplayer Options](#natsreplayer-options) |
+| `WithMaxAckPending` | `MaxAckPending` | Under a lower limit no new message is delivered while that many are unacknowledged |
+| `WithMaxRequestBatch` | `MaxRequestBatch` | See [NATSReplayer Options](#natsreplayer-options) |
+
+A process that calls `DequeueByPriority` and builds no worker is one of those processes:
+it writes the consumers as a `RetryBounded` worker would.
+
+A NATS worker checks the rule and enforces nothing.
+When it starts and then every 30 seconds, it reads the two consumers of each cluster from the server
+and compares `MaxDeliver`, `BackOff`, `MaxAckPending`, `MaxRequestBatch` and `AckWait` with what its own process would write.
+For each setting that differs it logs one line at `Error`:
+
+```text
+replay consumer setting differs from this worker's configuration
+    cluster=A consumer=helix-worker-high-A setting=MaxDeliver expected=-1 found=5
+```
+
+`expected` is the value this process would write and `found` the value on the server.
+The line does not say which process wrote that value.
+The check never writes to a consumer,
+so the line is logged again by every check until a process writes the consumer again.
+To repair a difference, bring the settings of every process in line,
+then restart a worker process that carries the intended configuration:
+its first fetch from each consumer writes it.
+During a rolling change of one of these settings, the processes still on the old value log until they are restarted.
+
+What the check does not report:
+
+- A worker compares only a consumer that its own process has written and still holds.
+  The check at start normally compares nothing, because the worker has not fetched yet,
+  and a consumer the worker does not fetch from is never compared:
+  both of a cluster's while its gate stays closed, and the low-priority one while `WithStrictPriority` keeps it unfetched.
+- A configuration that is written and replaced between two checks is never seen.
+- A process that runs no worker with this check, an earlier release or a manual `DequeueByPriority` caller, writes and never checks.
+  When the checking side wrote last, nobody logs, and the other side runs on values it did not set.
+- A reported difference does not bring back messages the server stopped delivering while a finite limit was in force.
+
+The check sends one consumer-info request for each consumer, four per worker every 30 seconds.
+It needs permission to request consumer info on the stream (`$JS.API.CONSUMER.INFO.<stream>.<consumer>`),
+which fetching and the depth read do not need.
+Without that permission each read gets no reply and waits its full 5 seconds, so a check takes 10 seconds per cluster,
+that cluster's `{prefix}_replay_queue_depth` gauge is not refreshed during it,
+and the NATS client reports a permissions violation for each request.
+A read that fails is logged at `Debug`, and nothing is compared.
+
+Two workers built on one replayer do not get a redelivery schedule each.
+The replayer holds one schedule, that of the `RetryWhileRetained` worker built last, whether or not that worker was started,
+and both workers compare with it.
+Each of them runs its own check, so the requests and the log lines double.
+
+### 12. Do Not Edit the Worker's Consumers
+
+Do not edit, pre-create or re-create the worker's four durable consumers,
+`helix-worker-{high,low}-{A,B}`.
+The worker writes each of them whole.
+A change to a setting the worker depends on is logged as a difference by a process that has already written its own configuration to the consumer and still holds it,
+and a change to any other setting, except a pause, which the server keeps, is replaced the next time a process writes the consumer.
+
+One case does not recover on its own.
+A consumer that carries a value the server refuses to change in an update,
+`MaxWaiting` for example, makes every later write by a worker fail.
+The server refuses that change for an administrator as well,
+so the case arises when the consumer is created by hand,
+or deleted and created again by hand, with such a value.
+Every fetch of a process that has to write the consumer then fails with a logged error.
+Restarting the process does not help: the first fetch after the restart is the same refused write.
+A process that was already fetching keeps working until it next has to write the consumer:
+after a restart, after the consumer was reported gone, or when a worker with the retained policy is built in that process.
+So the failure can appear long after the change.
+The line the consumer check logs does not report it.
+To recover, delete the consumer and let a worker create it again;
+[Messages Stay in the Stream and Are Never Delivered](#messages-stay-in-the-stream-and-are-never-delivered) says what deleting a consumer does.
+
 ## Troubleshooting
 
 ### Messages Not Being Processed
@@ -1405,6 +1516,88 @@ on NATS, terminated at decode like a corrupt message.
    ```bash
    nats stream ls
    ```
+
+### Consumer Configuration Differs
+
+A NATS worker logs this line at `Error`, once for each setting, every 30 seconds:
+
+```text
+replay consumer setting differs from this worker's configuration
+    cluster=A consumer=helix-worker-high-A setting=MaxDeliver expected=-1 found=5
+```
+
+A consumer this process has written holds another value (`found`) than this process would write (`expected`).
+The usual cause is another process on the stream that runs with other settings:
+a different retry policy, an earlier release, or a caller of `DequeueByPriority` that builds no worker.
+A consumer edited by hand produces the same line.
+The worker changes nothing about it.
+
+1. **Find the processes that run with another value** and bring their settings in line.
+   [One Configuration per Stream](#11-one-configuration-per-stream) lists the option behind each consumer setting.
+   The line does not name the process that wrote the value.
+
+2. **Restart a worker process that carries the intended configuration.**
+   Its first fetch from each consumer writes it, and the line stops.
+   Until a process writes the consumer again the value found stays in force, also for the process that reported it.
+
+3. **When the setting is `MaxDeliver`, look for messages the server no longer delivers.**
+   A finite value found under `RetryWhileRetained`, or one lower than the expected value under `RetryBounded`, can have left some.
+   The next entry says how to tell and what brings them back.
+
+A worker that logs no such line has not shown that the stream is uniform:
+[One Configuration per Stream](#11-one-configuration-per-stream) lists what the check does not report.
+
+### Messages Stay in the Stream and Are Never Delivered
+
+A worker consumer that carried a finite `MaxDeliver` stops delivering a message once the message has used that many deliveries.
+The message stays in the stream, the consumer counts it as neither undelivered nor unacknowledged, and no worker attempts it again.
+Under `RetryWhileRetained` this happens when another process wrote a finite limit onto a consumer the worker shares
+(see [Consumer Configuration Differs](#consumer-configuration-differs) above);
+under `RetryBounded` it happens when another process wrote a lower limit than the worker's own.
+Correcting the configuration does not bring such a message back.
+Deleting the consumer does: the next fetch re-creates it, and it delivers every message the stream still holds.
+
+1. **Stop whatever writes the differing configuration**, or bring its settings in line.
+   The worker's log line names the setting and the value it found, not the process that wrote it.
+   Until this is done the limit returns, and the rest of the procedure only starts the count again.
+
+2. **End every process that has fetched from the affected consumer, or close its NATS connection.**
+   That is every worker process on the stream, and every caller of `Dequeue` or `DequeueByPriority`.
+   `Worker.Stop` and `NATSReplayer.Close` are not enough: both leave the connection open,
+   and an acknowledgement can still be sent on an open connection, for example one buffered during a reconnect.
+   An acknowledgement issued for a delivery of the old consumer that arrives after the consumer was re-created settles the new consumer's delivery of the same message.
+   The message then leaves the stream without an attempt and without an `OnDrop` call.
+
+   Closing the connection or ending the process stops later acknowledgements only.
+   Nothing in this procedure confirms that the server has processed the ones already sent,
+   so one that is still in transit when the consumer is deleted can have the same effect.
+   Leave time between this step and step 4; no duration can be given.
+   Treat a message that disappears without an attempt after the procedure as a possible effect of it.
+
+3. **Identify the affected consumer.**
+   Worker consumers are named `helix-worker-high-A`, `helix-worker-low-A`, `helix-worker-high-B` and `helix-worker-low-B`.
+   Compare the stream's message count for the subject `{prefix}.{priority}.{cluster}` with the undelivered and unacknowledged counts that `nats consumer info` reports for the consumer.
+   A subject that holds more messages than the consumer counts is affected.
+   The acknowledgement floor in the consumer info is not a usable sign.
+
+4. **Delete that consumer.**
+   ```bash
+   nats consumer rm <stream> <consumer>
+   ```
+
+5. **Start the processes again.**
+   The first fetch re-creates the consumer, which starts at the oldest message the stream still holds.
+
+6. **Verify:** `{prefix}_replay_queue_depth` for the cluster falls,
+   `nats consumer info` shows the expected configuration, and the worker no longer logs a consumer setting that differs.
+
+Limits:
+
+- Only messages the stream still retains come back;
+  `MaxAge` and the stream's size limits keep removing messages throughout.
+- Every unacknowledged message on that subject is delivered again, not only the stuck ones,
+  and every delivery count starts again at 1, so under `RetryBounded` each message gets a full budget again.
+- The same applies to `helix-worker-A` and `helix-worker-B`, the consumers `Dequeue` uses, and to their callers in step 2.
 
 ### High Replay Latency
 

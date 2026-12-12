@@ -16,6 +16,19 @@ import (
 // and, under WithEvictionWatch, the eviction watch.
 const depthRefreshInterval = time.Second
 
+// consumerCheckInterval is how long a NATS worker leaves between two checks of a cluster's consumers,
+// measured from the start of one check to the start of the next.
+// The check runs on the housekeeping pass that first finds the interval elapsed, so a slow pass makes it later.
+// docs/replay-system.md and the changelog quote the value.
+const consumerCheckInterval = 30 * time.Second
+
+// The log lines of the consumer check.
+// docs/replay-system.md quotes the first with its attributes.
+const (
+	consumerSettingDiffersLog = "replay consumer setting differs from this worker's configuration"
+	consumerReadFailedLog     = "failed to read replay consumer"
+)
+
 // natsLoop names a background loop that natsBackend.start runs beside its fetch loop.
 // The tick seam uses it to tell the loops of one cluster apart.
 type natsLoop int
@@ -76,6 +89,10 @@ type natsBackend struct {
 	// waits on the channel it gets back between passes, and calls the returned function as it returns.
 	// Production code leaves it nil.
 	loopTicks func(loop natsLoop, cluster types.ClusterID, interval time.Duration) (<-chan time.Time, func())
+
+	// now is a test seam for the clock the housekeeping loop reads to decide whether a consumer check is due.
+	// Production code leaves it nil, and the loop reads time.Now.
+	now func() time.Time
 
 	// leases holds, per cluster, the messages that cluster's goroutine has fetched and not yet settled.
 	// The worker constructor fills it.
@@ -203,7 +220,7 @@ type natsDequeueResult struct {
 func (b *natsBackend) start(cluster types.ClusterID) {
 	defer b.wg.Done()
 
-	// Stop cancels the depth read and the attempt in flight,
+	// Stop cancels the depth read, the consumer read and the attempt in flight,
 	// so a server or a cluster that stops answering cannot hold Worker.Stop for their timeouts.
 	// It does not cancel a fetch in flight, which nothing can: the fetch loop reads it to its end and then stops.
 	// So Stop waits for one fetch, the one in flight or one that had just passed the stop check in pull.
@@ -373,12 +390,15 @@ func (b *natsBackend) housekeep(ctx context.Context, cluster types.ClusterID) {
 	ticks, stopTicks := b.ticker(natsHousekeepingLoop, cluster, depthRefreshInterval)
 	defer stopTicks()
 
+	// checkDue is when the next consumer check is due.
+	// It is zero before the first check, so the pass at start runs one.
+	var checkDue time.Time
 	for {
 		// A tick can be waiting when Stop arrives, and no pass starts after Stop.
 		if b.stopping() || ctx.Err() != nil {
 			return
 		}
-		b.housekeepingPass(ctx, cluster)
+		checkDue = b.housekeepingPass(ctx, cluster, checkDue)
 
 		select {
 		case <-ctx.Done():
@@ -388,14 +408,72 @@ func (b *natsBackend) housekeep(ctx context.Context, cluster types.ClusterID) {
 	}
 }
 
-// housekeepingPass runs the steps of one housekeeping pass, each under its own deadline.
-func (b *natsBackend) housekeepingPass(ctx context.Context, cluster types.ClusterID) {
+// housekeepingPass runs the steps of one housekeeping pass that are due, each read under its own deadline.
+// The depth read is due on every pass.
+// The consumer check is due once checkDue has passed on the clock.
+// Its interval is measured on the clock and not counted in ticks,
+// because a pass slower than a tick drops the ticks in between.
+// The clock is read after the depth read, so an overdue check waits for that one read and for nothing else.
+//
+// Returns:
+//   - time.Time: When the next consumer check is due
+func (b *natsBackend) housekeepingPass(ctx context.Context, cluster types.ClusterID, checkDue time.Time) time.Time {
 	// The depth gauge is read from the stream, not the consumers,
 	// so it is kept current while the cluster is gated too:
 	// the backlog it holds is what an operator watches while the gate is closed.
 	depthCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	b.reportDepth(depthCtx, cluster)
 	cancel()
+
+	started := b.clock()
+	if started.Before(checkDue) {
+		return checkDue
+	}
+	b.checkConsumers(ctx, cluster)
+
+	return started.Add(consumerCheckInterval)
+}
+
+// clock is time.Now, or the test seam installed in now.
+func (b *natsBackend) clock() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+
+	return time.Now()
+}
+
+// checkConsumers reads the cluster's two consumers from the server, each read under its own deadline,
+// and logs at Error every setting one of them holds with another value than this process would write to it.
+// It reports and repairs nothing:
+// it writes to no consumer, so a difference is logged again by every check until an operator removes it.
+// A read that fails is logged at Debug, and the consumer is read again by the next check.
+// checkConsumer says which consumers are compared.
+func (b *natsBackend) checkConsumers(ctx context.Context, cluster types.ClusterID) {
+	for _, priority := range []types.PriorityLevel{types.PriorityHigh, types.PriorityLow} {
+		name, filterSubject := b.replayer.workerConsumer(cluster, priority)
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		differing, err := b.replayer.checkConsumer(readCtx, name, filterSubject)
+		cancel()
+		if err != nil {
+			b.config.Logger.Debug(consumerReadFailedLog,
+				"cluster", b.clusterName(cluster),
+				"consumer", name,
+				"error", err.Error(),
+			)
+
+			continue
+		}
+		for _, setting := range differing {
+			b.config.Logger.Error(consumerSettingDiffersLog,
+				"cluster", b.clusterName(cluster),
+				"consumer", name,
+				"setting", setting.name,
+				"expected", setting.expected,
+				"found", setting.found,
+			)
+		}
+	}
 }
 
 // ticker returns the channel a background loop waits on between passes and the function that releases it:

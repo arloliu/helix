@@ -28,6 +28,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A NATS worker holding a cluster leaves its messages in the stream, where they age toward `MaxAge`;
   the gate is local to the worker that asks, and a manual `Dequeue` does not consult it.
   See [Hold Replay Back per Cluster](docs/replay-system.md#9-hold-replay-back-per-cluster).
+- **A NATS worker reports consumer settings that differ from its own.**
+  When it starts and then every 30 seconds, it reads the two consumers of each cluster from the server
+  and logs at `Error` each of `MaxDeliver`, `BackOff`, `MaxAckPending`, `MaxRequestBatch` and `AckWait`
+  that a consumer its process has written holds with another value than that process would write.
+  The line names the consumer, the setting, the value expected and the value found.
+  The check reports and repairs nothing: it never writes to a consumer,
+  so the line repeats until a process writes the consumer again.
+  Every process on a stream shares those consumers, and the configuration written last is in force.
+  So six settings must be the same in every process that shares a stream,
+  a process that calls `DequeueByPriority` and builds no worker included:
+  `WithRetryPolicy`, `WithMaxDeliver`, `WithAckWait`, `WithMaxAckPending`, `WithMaxRequestBatch` and a worker's `WithMaxRetryDelay`.
+  Changing the retry policy, or `WithMaxDeliver` under `RetryBounded`, means stopping every worker on the stream first.
+  The check needs permission to request consumer info on the stream, which a worker did not need before.
+  Without it each read waits its full 5 seconds, a check takes 10 seconds per cluster,
+  that cluster's `replay_queue_depth` gauge is not refreshed during it,
+  and the NATS client reports a permissions violation for each request.
+  With the permission, the depth read that follows a check is later by the two requests the check sends.
+  See [One Configuration per Stream](docs/replay-system.md#11-one-configuration-per-stream),
+  and [Messages Stay in the Stream and Are Never Delivered](docs/replay-system.md#messages-stay-in-the-stream-and-are-never-delivered)
+  for the messages a finite delivery limit left behind.
 
 ### Changed
 
