@@ -409,6 +409,12 @@ var (
 	// reported as a dropped replay instead of failing later in a worker.
 	ErrUnsupportedReplayArg = errors.New("helix: replay cannot carry an argument of this type")
 
+	// ErrReplayBatchTooLarge reports a batch with more statements than a replay message can carry:
+	// 65535, the drivers' own batch limit.
+	// Both replayers reject such a payload at enqueue, before encoding any argument.
+	// Unlike [ErrReplayQueueFull] it is permanent: the same batch is rejected every time.
+	ErrReplayBatchTooLarge = errors.New("helix: replay batch has too many statements")
+
 	// ErrInvalidTimestamp reports a write timestamp of zero, either passed
 	// through WithTimestamp or returned by the client's TimestampProvider.
 	// The drivers treat zero as "assign the current time", which would give

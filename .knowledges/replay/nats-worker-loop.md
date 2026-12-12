@@ -9,7 +9,7 @@ sources:
   - {resource: replay/nats_worker.go, digest: sha256:bf48408a79a45d07, revision: 2075478}
   - {resource: replay/nats.go, digest: sha256:2021416b81f1b9be, revision: 2075478}
   - {resource: replay/worker.go, digest: sha256:d265056b87723f61, revision: 2075478}
-  - {resource: replay/validation.go, digest: sha256:0dceffa4ce6be338, revision: 2075478}
+  - {resource: replay/validation.go, digest: sha256:daa1029e1cdce1f1, revision: 2075478}
 ---
 
 # What it does

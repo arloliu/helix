@@ -167,3 +167,8 @@
   the edits are doc comments on the consumer check, the consumer gauges, `Worker.Start`, `Worker.Stop` and `ReplayMessage.Term`, which those entries do not describe.
 * **Update**: every entry that cites `replay/worker.go` refreshes that digest only;
   the edit is the doc comment of `Worker.MetricsConfigured`, which those entries do not describe.
+* **Update**: [Replay argument encoding](/replay/argument-encoding.md) names the error a batch above the statement limit is refused with,
+  `types.ErrReplayBatchTooLarge`, and refreshes the `replay/validation.go` digest.
+  [NATS worker loop](/replay/nats-worker-loop.md) refreshes the `replay/validation.go` digest
+  and [Not-found folding](/root/not-found-folding.md) that of `types/types.go`;
+  those entries do not describe the batch limit.

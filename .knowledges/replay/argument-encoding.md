@@ -7,7 +7,7 @@ status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-11T00:00:00Z}
 sources:
   - {resource: replay/nats.go, digest: sha256:2021416b81f1b9be, revision: 2075478}
-  - {resource: replay/validation.go, digest: sha256:0dceffa4ce6be338, revision: 2075478}
+  - {resource: replay/validation.go, digest: sha256:daa1029e1cdce1f1, revision: 2075478}
   - {resource: replay/nats_message.go, digest: sha256:a9312062783e2571, revision: 9416532}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
 ---
@@ -51,8 +51,9 @@ into `types.ErrUnsupportedReplayArg` with a nil result.
 The message names the argument's index, its `%T` and the panic value's `%T`; it formats nothing with `%v`.
 
 The number of statements in a batch is bounded at both ends.
-At admission `validateBatchStatementCount` refuses a batch of more than `maxReplayBatchStatements` (65535, the drivers' batch limit),
-before any argument is encoded; both `validatePayload` and `NATSReplayer.Enqueue` call it, and it counts only when `IsBatch` is set.
+At admission `validateBatchStatementCount` refuses a batch of more than `maxReplayBatchStatements` (65535, the drivers' batch limit)
+with `types.ErrReplayBatchTooLarge`, before any argument is encoded;
+both `validatePayload` and `NATSReplayer.Enqueue` call it, and it counts only when `IsBatch` is set.
 At decode the file-level `//msgp:limit arrays:65535` directive in `replay/nats_message.go` makes the generated
 `UnmarshalMsg` and `DecodeMsg` return the bare `msgp.ErrLimitExceeded` before they size the statement slice,
 which the fetch loop hands to `handleCorrupt` like any other decode error.
