@@ -226,3 +226,9 @@
   [NATS worker loop](/replay/nats-worker-loop.md), [NATS poison budget](/replay/nats-poison-budget.md),
   [NATS stream ownership](/replay/nats-stream-ownership.md) and [Replay argument encoding](/replay/argument-encoding.md)
   refresh the `replay/nats.go` digest only; the edit is `Dequeue`'s filter, which those entries do not describe.
+* **Update**: [Not-found folding](/root/not-found-folding.md) records that the failover site keeps a session's own not-found in the chain,
+  wrapped together with `ErrNotFoundUnconfirmed`, and turns only the bare sentinel into the marker itself.
+  [Observation hub](/root/observation-hub.md) refreshes the `read_path.go` digest only.
+  [NATS consumers](/replay/nats-consumers.md), [NATS worker loop](/replay/nats-worker-loop.md), [Cluster gate](/replay/cluster-gate.md)
+  and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the `replay/worker.go` digest only;
+  the edit is `Worker.SetMetrics` taking the lifecycle lock, which those entries do not describe.
