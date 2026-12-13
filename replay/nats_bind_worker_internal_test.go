@@ -23,6 +23,7 @@ import (
 type reportRecorder struct {
 	*metrics.NopMetrics
 	reports chan string
+	dropped atomic.Int32 // lines the channel had no room for
 	// seen is every line the test has received, in order; only the test goroutine touches it.
 	seen []string
 }
@@ -31,12 +32,35 @@ func newReportRecorder() *reportRecorder {
 	return &reportRecorder{NopMetrics: metrics.NewNopMetrics(), reports: make(chan string, 4096)}
 }
 
-// reportf drops a line the test has no room for rather than hold up the worker.
+// reportf drops a line the test has no room for rather than hold up the worker, and counts it.
 func (r *reportRecorder) reportf(format string, args ...any) {
 	select {
 	case r.reports <- fmt.Sprintf(format, args...):
 	default:
+		r.dropped.Add(1)
 	}
+}
+
+// receiveAll receives every line still buffered.
+// Called once the worker has stopped, it leaves seen holding everything the worker reported:
+// no line can follow, and none was dropped.
+func (r *reportRecorder) receiveAll(t *testing.T) {
+	t.Helper()
+	r.awaitSeen(t, time.Second, func([]string) bool { return len(r.reports) == 0 }, "the buffered reports")
+	require.Zero(t, r.dropped.Load(), "the recorder dropped reports, so the history is incomplete")
+}
+
+// evicted adds up the evictions among lines.
+func evicted(lines []string) int {
+	sum := 0
+	for _, line := range lines {
+		var n int
+		if _, err := fmt.Sscanf(line, "evicted %d", &n); err == nil {
+			sum += n
+		}
+	}
+
+	return sum
 }
 
 func (r *reportRecorder) SetReplayQueueDepth(cluster types.ClusterID, depth int) {
@@ -61,23 +85,11 @@ func (r *reportRecorder) await(t *testing.T, want string) {
 	r.awaitSeen(t, 5*time.Second, func(seen []string) bool { return slices.Contains(seen, want) }, "the report "+want)
 }
 
-// awaitEvicted returns once the evictions reported add up to total.
+// awaitEvicted returns once the evictions reported add up to at least total.
 // The eviction watch reports what it finds on each poll, so one expiry can arrive in more than one report.
 func (r *reportRecorder) awaitEvicted(t *testing.T, total int, within time.Duration) {
 	t.Helper()
-	evicted := func(seen []string) int {
-		sum := 0
-		for _, line := range seen {
-			var n int
-			if _, err := fmt.Sscanf(line, "evicted %d", &n); err == nil {
-				sum += n
-			}
-		}
-
-		return sum
-	}
 	r.awaitSeen(t, within, func(seen []string) bool { return evicted(seen) >= total }, fmt.Sprintf("%d evictions", total))
-	require.Equal(t, total, evicted(r.seen))
 }
 
 // awaitSeen receives reports until done holds for every line received so far.
@@ -150,6 +162,12 @@ func TestNATSWorker_RunsOnABoundReplayer(t *testing.T) {
 	rec.await(t, fmt.Sprintf("max ack pending A %d 1000", types.PriorityHigh))
 	rec.await(t, fmt.Sprintf("undelivered A %d 2", types.PriorityHigh))
 	rec.awaitEvicted(t, 2, 10*time.Second)
+
+	// Stop joins every goroutine of the worker, so what it reports from here on is the whole of it.
+	worker.Stop()
+	rec.receiveAll(t)
+	require.Equal(t, 2, evicted(rec.seen), "each expired message is reported as evicted once, by the end of the run as well")
+	require.Empty(t, executed, "only cluster B's three messages ran")
 }
 
 // boundAccountPublish is every subject a bound replayer on stream BOUND with prefix "bnd" and its worker publish to.
@@ -187,13 +205,16 @@ func TestNATSReplayer_BoundReplayerNeedsOnlyItsOwnSubjects(t *testing.T) {
 	})
 	require.NoError(t, err)
 	violations := make(chan error, 64)
+	closed := make(chan struct{})
 	nc, err := nats.Connect(ns.ClientURL(), nats.UserInfo("replayer", "replayer"),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
 			select {
 			case violations <- err:
 			default:
 			}
-		}))
+		}),
+		// The client runs this and the error handler one after another, in the order it received what they report.
+		nats.ClosedHandler(func(*nats.Conn) { close(closed) }))
 	require.NoError(t, err)
 	t.Cleanup(nc.Close)
 	js, err := jetstream.New(nc)
@@ -227,9 +248,17 @@ func TestNATSReplayer_BoundReplayerNeedsOnlyItsOwnSubjects(t *testing.T) {
 
 	awaitCalls(t, executed, 3, "attempt")
 	rec.await(t, "depth A 0")
+
+	// Everything the worker sends has been sent once Stop returns, and the server has answered all of it once Flush returns.
+	// The handler for closing runs after the error handler has run for every refusal received before it.
+	worker.Stop()
+	require.NoError(t, nc.Flush())
+	nc.Close()
+	awaitClosed(t, closed, "the connection's closed handler to run")
 	select {
 	case err := <-violations:
 		t.Fatalf("the account was refused a subject: %v", err)
 	default:
 	}
+	require.Equal(t, int32(3), attempts.Load(), "the failed attempt and the two that succeeded, and no other")
 }
