@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `go mod tidy` also moves `go-logr/logr` to 1.4.4,
     and marks `moby/moby/api` as the direct dependency it already was.
   - No source changes: `go.mod` and `go.sum` only.
+- **`golang.org/x/crypto` 0.54.0 → 0.56.0**, resolving three `govulncheck` findings in its `ssh` package:
+  GO-2026-6354 and GO-2026-6355 (a deadlocked channel can deny service)
+  and GO-2026-6303 (the source-address option is not enforced for non-public-key authentication).
+  The root, `replay`, `topology` and `mirror` packages link its `nacl/box` and `curve25519` packages through `nats.go`;
+  its `ssh` package is linked only by the test helpers, through `testcontainers-go`.
+  A module that requires Helix and an older `x/crypto` gets 0.56.0.
+  No source changes: `go.mod` and `go.sum` only.
 
 ### Added
 
