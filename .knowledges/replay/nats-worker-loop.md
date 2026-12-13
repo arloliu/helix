@@ -7,7 +7,7 @@ status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-13T00:00:00Z}
 sources:
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
-  - {resource: replay/nats.go, digest: sha256:d85a606924f62246, revision: 81d0af0}
+  - {resource: replay/nats.go, digest: sha256:de2c06c3e37bf71d, revision: 2744723}
   - {resource: replay/worker.go, digest: sha256:c0f364f3158241d1, revision: 7e95ea5}
   - {resource: replay/validation.go, digest: sha256:c187cd7d5d6ad39d, revision: 2075478}
 ---

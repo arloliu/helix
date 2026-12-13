@@ -4,14 +4,14 @@ title: NATS consumers
 description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, how the first worker built fixes the replayer's retry policy, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, when a worker logs a consumer at its pending limit, which calls wait for a write, and what its lock and its closed flag each protect.
 tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, pending-limit-log, max-ack-pending, metrics, max-deliver, backoff, retained-delivery, retry-policy, lock, closed-flag, close, enqueue]
 status: draft
-generated: {by: "claude/opus-5.5", at: 2026-12-13T15:45:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-13T23:10:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:d85a606924f62246, revision: 81d0af0}
+  - {resource: replay/nats.go, digest: sha256:de2c06c3e37bf71d, revision: 2744723}
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
   - {resource: replay/worker.go, digest: sha256:c0f364f3158241d1, revision: 7e95ea5}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:0ccf0c312c4b4764, revision: 06386a0}
   - {resource: mirror_dispatch.go, digest: sha256:492e175860792985, revision: 06386a0}
-  - {resource: wiring.go, digest: sha256:18043cbe8cf7ddfb, revision: 06386a0}
+  - {resource: wiring.go, digest: sha256:2a45597c773673f7, revision: 313852e}
 ---
 
 # What it does
@@ -35,7 +35,7 @@ It does not say where the state behind them lives or which reads reach it.
 
 # How it works
 
-A replayer caches one handle per durable consumer name in `consumers`.
+A replayer caches one handle per durable consumer name in `consumers`, each in a `cachedConsumer` the map holds by pointer.
 `getOrCreateConsumer` looks the name up under the read lock of `mu`,
 and returns a cached handle without asking the server.
 On a miss it takes the write lock and, without releasing it,
@@ -119,7 +119,10 @@ The zero value stands for a durable that was not read or does not exist, and is 
    which sends one consumer-info request and returns a new handle that carries the answer.
    It does not call `Info` on the cached handle: that stores the answer in the handle, without a lock, while a fetch may be using it.
 3. It stops without comparing when no handle was cached, when the configuration could not be built,
-   or when the cache, read under the lock again, no longer holds that same handle.
+   or when the cache, read under the lock again, no longer holds that same entry.
+   It compares the two entries by pointer and never the handles:
+   comparing two `jetstream.Consumer` values panics when their dynamic type cannot be compared, as a wrapper's may not be,
+   and the check runs on the worker's housekeeping goroutine.
    The result then carries the info and nothing else.
 4. Otherwise `differingConsumerSettings` compares `MaxDeliver`, `BackOff`, `MaxAckPending`, `MaxRequestBatch` and `AckWait`.
    `BackOff` is compared as a sequence, so an absent schedule equals an empty one.

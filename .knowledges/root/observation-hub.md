@@ -8,7 +8,7 @@ generated: {by: "claude/fable-5.2", at: 2026-11-14T00:00:00Z}
 sources:
   - {resource: health.go, digest: sha256:7ad4310eb455affe, revision: 6d03193}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 6d03193}
-  - {resource: wiring.go, digest: sha256:18043cbe8cf7ddfb, revision: 9416532}
+  - {resource: wiring.go, digest: sha256:2a45597c773673f7, revision: 313852e}
   - {resource: read_path.go, digest: sha256:6c9e35af97f5dd13, revision: 7e95ea5}
   - {resource: write_path.go, digest: sha256:7be28d0c3c60adc1, revision: 6d03193}
   - {resource: query.go, digest: sha256:c1b63694c2c76804, revision: d5ce724}
