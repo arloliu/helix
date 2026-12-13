@@ -50,7 +50,9 @@ so the next fetch writes the durable again.
 **What is written, and when.**
 `consumerConfig` builds what `getOrCreateConsumer` sends, with the lock held.
 It is a complete configuration, built from the replayer's local state alone; nothing reads the consumer first.
-It carries the name, the filter subject, explicit acknowledgement and delivery from the start of the stream,
+It carries the name, explicit acknowledgement and delivery from the start of the stream,
+the filter as `FilterSubject` when there is one subject and as `FilterSubjects` when there are more,
+which only a manual `Dequeue` sends: the cluster's high and low subjects, so a bound stream's other subjects never reach it,
 and `MaxDeliver`, `MaxAckPending`, `MaxRequestBatch` and `AckWait` from the replayer's configuration.
 While `redeliveryBackoff` is set, it carries `MaxDeliver` -1 in place of the configured value,
 and that schedule as `BackOff`.

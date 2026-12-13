@@ -798,6 +798,9 @@ func (n *NATSReplayer) Enqueue(ctx context.Context, payload types.ReplayPayload)
 // creates via DequeueByPriority on the same stream: JetStream rejects the
 // second consumer on a WorkQueuePolicy stream, so do not call Dequeue
 // alongside a [Worker] processing the same cluster.
+// The consumer filters the cluster's high and low priority subjects and no other,
+// so it leaves other messages on a bound stream alone;
+// two filter subjects need nats-server 2.10 or later.
 //
 // Parameters:
 //   - ctx: Context for cancellation
@@ -817,9 +820,12 @@ func (n *NATSReplayer) Dequeue(ctx context.Context, cluster types.ClusterID, bat
 	}
 
 	consumerName := "helix-worker-" + string(cluster)
-	filterSubject := n.config.SubjectPrefix + ".*." + string(cluster)
+	// The two replay subjects and not "{prefix}.*.{cluster}":
+	// a bound stream may hold other messages under the prefix, and one of them would fail to decode and be terminated.
+	_, highSubject := n.workerConsumer(cluster, types.PriorityHigh)
+	_, lowSubject := n.workerConsumer(cluster, types.PriorityLow)
 
-	consumer, err := n.getOrCreateConsumer(ctx, consumerName, filterSubject)
+	consumer, err := n.getOrCreateConsumer(ctx, consumerName, highSubject, lowSubject)
 	if err != nil {
 		return nil, err
 	}
@@ -912,7 +918,7 @@ func (n *NATSReplayer) dequeueWithWait(
 func (n *NATSReplayer) getOrCreateConsumer(
 	ctx context.Context,
 	consumerName string,
-	filterSubject string,
+	filterSubjects ...string,
 ) (jetstream.Consumer, error) {
 	n.mu.RLock()
 	consumer, ok := n.consumers[consumerName]
@@ -932,7 +938,7 @@ func (n *NATSReplayer) getOrCreateConsumer(
 		return consumer, nil
 	}
 
-	cfg, err := n.consumerConfig(consumerName, filterSubject)
+	cfg, err := n.consumerConfig(consumerName, filterSubjects...)
 	if err != nil {
 		return nil, err
 	}
@@ -949,18 +955,23 @@ func (n *NATSReplayer) getOrCreateConsumer(
 // consumerConfig returns the configuration this replayer writes to the durable consumerName as things stand now.
 // It is a whole configuration, not a change to one,
 // and it depends on whether a worker has installed a redelivery schedule.
+// One filter subject is written as FilterSubject, and more as FilterSubjects, which needs nats-server 2.10 or later.
 // The caller holds mu, which guards that schedule.
-func (n *NATSReplayer) consumerConfig(consumerName, filterSubject string) (jetstream.ConsumerConfig, error) {
+func (n *NATSReplayer) consumerConfig(consumerName string, filterSubjects ...string) (jetstream.ConsumerConfig, error) {
 	consumerConfig := jetstream.ConsumerConfig{
 		Name:            consumerName,
 		Durable:         consumerName,
-		FilterSubject:   filterSubject,
 		AckPolicy:       jetstream.AckExplicitPolicy,
 		DeliverPolicy:   jetstream.DeliverAllPolicy,
 		MaxDeliver:      n.config.MaxDeliver,
 		MaxAckPending:   n.config.MaxAckPending,
 		MaxRequestBatch: n.config.MaxRequestBatch,
 		AckWait:         n.config.AckWait,
+	}
+	if len(filterSubjects) == 1 {
+		consumerConfig.FilterSubject = filterSubjects[0]
+	} else {
+		consumerConfig.FilterSubjects = filterSubjects
 	}
 	if n.redeliveryBackoff != nil {
 		// The worker owns the poison budget; the server must never drop a
