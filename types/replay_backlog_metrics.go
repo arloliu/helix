@@ -53,6 +53,9 @@ const (
 //     while a cluster's gate is closed, or while every message waits for redelivery,
 //     it reads the age the last taken message had when it was taken.
 //     A NATS worker whose read of the stream fails leaves the gauge where it was.
+//     A NATS worker's read that counts no message can reset the gauge
+//     after a message published since the server answered that read has been taken:
+//     the gauge then reads 0 until that message, or the next one, is taken again.
 //     Read it together with the queue depth gauge.
 //   - IncReplayWorkerDropped: incremented for each drop the worker reports,
 //     labelled with one of the ReplayDrop reason constants.
