@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Dependency bumps resolving two Dependabot alerts.**
+  The vulnerable packages are linked only by Helix's own test packages under `internal/test/`.
+  - `github.com/klauspost/compress` 1.19.0 → 1.20.2
+    (GHSA-fpmh-frq8-7rj8, high: zstd panics on two-block frames).
+    The root, `replay`, `topology` and `mirror` packages link its `flate` package through `nats.go`;
+    its `zstd` package is linked only by the test helpers.
+  - `go.opentelemetry.io/otel/trace` 1.44.0 → 1.47.0
+    (GHSA-q7gw-24fr-5p69, moderate: `AttributeValueLengthLimit` is bypassed), through `moby/moby/client` in the tests.
+    `otel` and `otel/metric` move to 1.47.0 with it.
+  - `otel` 1.47.0 requires `github.com/stretchr/testify` 1.12.1, so that test dependency moves up from 1.11.1;
+    a module that requires Helix and an older testify gets 1.12.1.
+  - `go mod tidy` also moves `go-logr/logr` to 1.4.4,
+    and marks `moby/moby/api` as the direct dependency it already was.
+  - No source changes: `go.mod` and `go.sum` only.
+
 ### Added
 
 - **`ErrNotFoundUnconfirmed`**, the not-found a single-row read returns when only one cluster answered
