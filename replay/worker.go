@@ -702,12 +702,10 @@ func (w *Worker) MetricsConfigured() bool {
 // SetMetrics replaces the worker's metrics collector,
 // for the base replay series and for every optional replay interface the collector implements.
 //
-// It is a call to make before [Worker.Start], and never concurrently with it:
-// a started worker reads its collector without a lock.
+// It is a call to make before [Worker.Start].
 // On a worker that has been started, whether it is still running or has been stopped,
 // SetMetrics changes nothing and logs nothing.
-// That check covers a call made after Start has returned;
-// it does not synchronize with a Start in progress.
+// A call made while Start or Stop is changing the worker's state waits for that change.
 //
 // SetMetrics also changes nothing once [Worker.MetricsConfigured] returns true
 // (the caller's explicit choice wins) or if m is nil.
@@ -720,6 +718,11 @@ func (w *Worker) MetricsConfigured() bool {
 // Parameters:
 //   - m: The metrics collector to use
 func (w *Worker) SetMetrics(m types.MetricsCollector) {
+	// Stop clears running before it sets stopped, under this lock;
+	// a call that read the two without it could fall between them and replace the collector under the worker's goroutines.
+	w.lifecycle.Lock()
+	defer w.lifecycle.Unlock()
+
 	if w.running.Load() || w.stopped.Load() {
 		return
 	}

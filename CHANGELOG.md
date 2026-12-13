@@ -191,6 +191,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is a call to make before `Start`, which is when `NewCQLClient` makes it.
   On a worker that is running or has been stopped it returns without replacing the collector and logs nothing,
   where it replaced the collector under the worker's goroutines, a data race.
+  A call made while `Start` or `Stop` is changing the worker's state waits for that change.
 - **`replay.Worker.SetClusterNames` changes nothing on a worker that has been started.**
   It is a call to make before `Start`, which is when `NewCQLClient` makes it.
   On a worker that is running or has been stopped it returns without changing the names,

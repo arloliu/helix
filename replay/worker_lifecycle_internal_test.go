@@ -94,6 +94,24 @@ func TestWorker_SetClusterNamesFromACallbackDuringStopReturnsAtOnce(t *testing.T
 	require.Equal(t, DefaultWorkerConfig().ClusterNames, worker.config.ClusterNames)
 }
 
+// TestWorker_SetMetricsFromACallbackDuringStopReturnsAtOnce pins that SetMetrics called from a worker callback
+// while a stop is in progress returns at once and changes nothing,
+// because Stop does not hold the lifecycle lock while it waits.
+func TestWorker_SetMetricsFromACallbackDuringStopReturnsAtOnce(t *testing.T) {
+	configured := make(chan bool, 1)
+	stopped := stopWithQueuedPayload(t, func(w *Worker) {
+		w.SetMetrics(newOptionalCollector())
+		configured <- w.MetricsConfigured()
+	})
+	select {
+	case got := <-configured:
+		require.False(t, got, "a call after Start changes nothing")
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetMetrics did not return from inside OnDrop")
+	}
+	awaitClosed(t, stopped, "Stop must return")
+}
+
 // TestWorker_StopBeforeStartIsANoOpAndStopIsTerminal pins the lifecycle errors:
 // a Stop before Start changes nothing,
 // and a Stop after Start is terminal.
