@@ -6,7 +6,7 @@ tags: [replay, nats, stream, bind, managed, create-or-update, validation, snapsh
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-13T00:00:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:bcb58a52d100b281, revision: cd56921}
+  - {resource: replay/nats.go, digest: sha256:d85a606924f62246, revision: 81d0af0}
   - {resource: replay/validation.go, digest: sha256:c187cd7d5d6ad39d, revision: cd56921}
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: cd56921}
   - {resource: wiring.go, digest: sha256:18043cbe8cf7ddfb, revision: cd56921}

@@ -4,9 +4,9 @@ title: NATS consumers
 description: When a NATS replayer writes a durable consumer and what the write carries, what building a retained worker does to consumers created earlier, how the first worker built fixes the replayer's retry policy, which consumers a worker's check compares with that configuration and when, which call sets or clears each of the four consumer gauges, when a worker logs a consumer at its pending limit, which calls wait for a write, and what its lock and its closed flag each protect.
 tags: [replay, nats, consumer, durable, cache, consumer-config, consumer-check, consumer-gauges, pending-limit-log, max-ack-pending, metrics, max-deliver, backoff, retained-delivery, retry-policy, lock, closed-flag, close, enqueue]
 status: draft
-generated: {by: "claude/fable-5.2", at: 2026-12-13T00:00:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-13T15:45:00Z}
 sources:
-  - {resource: replay/nats.go, digest: sha256:bcb58a52d100b281, revision: 06386a0}
+  - {resource: replay/nats.go, digest: sha256:d85a606924f62246, revision: 81d0af0}
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
   - {resource: replay/worker.go, digest: sha256:188a697a5027d295, revision: 06386a0}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:0ccf0c312c4b4764, revision: 06386a0}

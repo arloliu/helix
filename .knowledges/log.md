@@ -221,3 +221,8 @@
   [NATS poison budget](/replay/nats-poison-budget.md), [NATS stream ownership](/replay/nats-stream-ownership.md)
   and [Replay argument encoding](/replay/argument-encoding.md) refresh the `replay/nats.go` digest only;
   the edits are the lock and the Godoc of `Pending` and `PendingByCluster`, which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) records that a manual `Dequeue` writes its consumer with two filter subjects,
+  the cluster's high and low ones, as `FilterSubjects`, and every other consumer keeps one `FilterSubject`.
+  [NATS worker loop](/replay/nats-worker-loop.md), [NATS poison budget](/replay/nats-poison-budget.md),
+  [NATS stream ownership](/replay/nats-stream-ownership.md) and [Replay argument encoding](/replay/argument-encoding.md)
+  refresh the `replay/nats.go` digest only; the edit is `Dequeue`'s filter, which those entries do not describe.
