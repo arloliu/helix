@@ -279,12 +279,28 @@ func TestReplayGate_SuppliedWorkerBindsTheClientGateLate(t *testing.T) {
 	replayer := replay.NewMemoryReplayer(replay.WithQueueCapacity(4))
 	executor := newCountingExecutor()
 	var bound atomic.Pointer[CQLClient]
+	// The gate signals each refusal on the channel of the rule that refused, so the test sees it was asked.
+	unpublished, byClient := make(chan struct{}, 1), make(chan struct{}, 1)
+	refuse := func(rule chan<- struct{}) bool {
+		select {
+		case rule <- struct{}{}:
+		default:
+		}
+
+		return false
+	}
 	worker := replay.NewMemoryWorker(replayer, executor.execute,
 		replay.WithPollInterval(2*time.Millisecond),
 		replay.WithClusterGate(func(c types.ClusterID) bool {
 			client := bound.Load()
+			if client == nil {
+				return refuse(unpublished)
+			}
+			if !client.ReplayAllowed(c) {
+				return refuse(byClient)
+			}
 
-			return client != nil && client.ReplayAllowed(c)
+			return true
 		}),
 	)
 	// Queued before the client exists: the worker starts inside NewCQLClient.
@@ -294,12 +310,12 @@ func TestReplayGate_SuppliedWorkerBindsTheClientGateLate(t *testing.T) {
 	require.True(t, worker.IsRunning(), "the client started the supplied worker")
 	require.True(t, client.ReplayAllowed(ClusterA), "the client's own rule would permit the replay")
 
-	time.Sleep(30 * time.Millisecond)
+	waitSignal(t, unpublished, "the gate to refuse before the client is published")
 	require.Zero(t, executor.count.Load(), "the gate stays closed until the client is published")
 
 	strategy.degraded.Store(true)
 	bound.Store(client)
-	time.Sleep(30 * time.Millisecond)
+	waitSignal(t, byClient, "the gate to refuse by the client's rule")
 	require.Zero(t, executor.count.Load(), "once published, the worker follows the client's composed gate")
 
 	strategy.degraded.Store(false)
