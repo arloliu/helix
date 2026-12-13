@@ -232,3 +232,12 @@
   [NATS consumers](/replay/nats-consumers.md), [NATS worker loop](/replay/nats-worker-loop.md), [Cluster gate](/replay/cluster-gate.md)
   and [Client lifecycle order](/root/client-lifecycle-order.md) refresh the `replay/worker.go` digest only;
   the edit is `Worker.SetMetrics` taking the lifecycle lock, which those entries do not describe.
+* **Update**: [NATS consumers](/replay/nats-consumers.md) records that the cache holds each consumer handle in an entry kept by pointer,
+  and that the consumer check compares those entries, never the handles, whose comparison panics for a type that cannot be compared.
+  [NATS worker loop](/replay/nats-worker-loop.md), [NATS poison budget](/replay/nats-poison-budget.md),
+  [NATS stream ownership](/replay/nats-stream-ownership.md) and [Replay argument encoding](/replay/argument-encoding.md)
+  refresh the `replay/nats.go` digest only.
+  [NATS stream ownership](/replay/nats-stream-ownership.md), [Cluster gate](/replay/cluster-gate.md),
+  [Client lifecycle order](/root/client-lifecycle-order.md), [Observation hub](/root/observation-hub.md)
+  and [NATS consumers](/replay/nats-consumers.md) refresh the `wiring.go` digest only;
+  the edit is the `ReplayAllowed` Godoc example, which those entries do not describe.

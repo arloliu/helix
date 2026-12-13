@@ -11,7 +11,7 @@ sources:
   - {resource: replay/memory_retained.go, digest: sha256:1f89f1568b1bec61, revision: 9416532}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 2075478}
-  - {resource: wiring.go, digest: sha256:18043cbe8cf7ddfb, revision: 9416532}
+  - {resource: wiring.go, digest: sha256:2a45597c773673f7, revision: 313852e}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 6d03193}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 6d03193}
   - {resource: policy/adaptive_write.go, digest: sha256:3d13eb9178c1e948, revision: 6d03193}

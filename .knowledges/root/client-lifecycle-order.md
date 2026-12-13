@@ -6,7 +6,7 @@ tags: [root, lifecycle, close, shutdown, events, replay, mirror, recovery-probe]
 status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-12T00:00:00Z}
 sources:
-  - {resource: wiring.go, digest: sha256:18043cbe8cf7ddfb, revision: 9416532}
+  - {resource: wiring.go, digest: sha256:2a45597c773673f7, revision: 313852e}
   - {resource: session_lifecycle.go, digest: sha256:c684f1f0570943c4, revision: 9416532}
   - {resource: background_loop.go, digest: sha256:8a2019a45f53ba18, revision: 3b38f02}
   - {resource: recovery_probe.go, digest: sha256:8f5abaeb20268c68, revision: 3b38f02}
