@@ -219,6 +219,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A manual `Dequeue` no longer deletes messages on a bound stream that are not replay messages.**
+  Its consumer filtered `{prefix}.*.{cluster}`,
+  so on a stream whose subjects also cover other messages under the prefix, such as `{prefix}.audit.A`,
+  it fetched them, reported them as corrupt and terminated them, which removes them from a work-queue stream.
+  It now filters the cluster's high and low priority subjects and no other,
+  written as two filter subjects, which needs nats-server 2.10 or later.
+  `Dequeue` rewrites the durable `helix-worker-<cluster>` an earlier release created,
+  and a process on an earlier release that shares it writes the old filter back the next time it writes the durable.
+  Workers and `DequeueByPriority` were not affected.
 - **A nil pointer argument no longer panics at replay admission.**
   A nil `*time.Time`, `*uuid.UUID`, `*netip.Addr` or `*replay.UUID`, or a nil pointer to any type with a value-receiver marshal method,
   panicked when a bundled replayer encoded it.
