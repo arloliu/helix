@@ -9,7 +9,7 @@ sources:
   - {resource: read_path.go, digest: sha256:6c9e35af97f5dd13, revision: 7e95ea5}
   - {resource: slice_read.go, digest: sha256:c6400060a700096f, revision: 8ce9252}
   - {resource: scan_verified.go, digest: sha256:09cc1b2257b1f605, revision: 8ce9252}
-  - {resource: types/types.go, digest: sha256:53716f76c5f054fb, revision: 7e95ea5}
+  - {resource: types/types.go, digest: sha256:d08e87c367dfc1fe, revision: 3298911}
 ---
 
 # What it does

@@ -241,3 +241,7 @@
   [Client lifecycle order](/root/client-lifecycle-order.md), [Observation hub](/root/observation-hub.md)
   and [NATS consumers](/replay/nats-consumers.md) refresh the `wiring.go` digest only;
   the edit is the `ReplayAllowed` Godoc example, which those entries do not describe.
+* **Update**: [Observation hub](/root/observation-hub.md) records that an iterator whose first page failed over still reports the alternative's own error to `iterClosed`,
+  and that only the error the caller gets pairs it with the leg that failed over.
+  [Not-found folding](/root/not-found-folding.md) refreshes the `types/types.go` digest only;
+  the edit is the `DualClusterError` Godoc's read sentence, which that entry does not describe.
