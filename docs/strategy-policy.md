@@ -912,6 +912,9 @@ the failover policy's `ShouldFailover`, then the drain check, then the read stra
 When the alternative answers, the iterator that comes back belongs to it:
 `PageState()` encodes the alternative and `Close()` reports to it.
 When failover is refused or both legs expire, `Close()` returns `ErrClusterTimeout` or a `*types.DualClusterError`.
+When the alternative answers and its iterator later fails,
+`Close()`, `Scanner().Err()` and `SliceMap()` return a `*types.DualClusterError` pairing the first cluster's `ErrClusterTimeout` with the alternative's error,
+as a failing `Scan` does; a caller-context error is returned on its own.
 A first page ended by the caller's own context is the caller's doing, not the cluster's:
 no cluster-health signal is recorded and no failover follows.
 The attempt still counts one `read_total` and one `read_duration`,

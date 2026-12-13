@@ -13,22 +13,27 @@ import (
 
 // cqlIter implements the Iter interface for CQLClient.
 type cqlIter struct {
-	iter           cql.Iter
-	client         *CQLClient
-	cluster        ClusterID
-	holder         *sessionHolder  // the session the iterator was opened on
-	ctx            context.Context // the caller's context, for error provenance on Close
-	overrideActive bool            // captured from readTarget at creation, not re-evaluated
-	firstPage      *firstPageCtx   // the leg context the driver keeps; nil when the first page was not bounded
+	iter      cql.Iter
+	client    *CQLClient
+	cluster   ClusterID
+	holder    *sessionHolder  // the session the iterator was opened on
+	ctx       context.Context // the caller's context, for error provenance on Close
+	firstPage *firstPageCtx   // the leg context the driver keeps; nil when the first page was not bounded
 	// startedAt is when the iterator was opened, so its close can observe
 	// how long the caller held it.
 	// Zero for an iterator whose duration was already observed as a bounded
 	// first-page leg, which measures the leg WithClusterReadTimeout bounds
 	// rather than the caller's scan.
 	startedAt time.Time
+	// priorLegErr is the error of the first-page leg on the other cluster
+	// that failed over to this one; nil for every other iterator.
+	priorLegErr error
 
 	closeOnce sync.Once
-	closeErr  error
+	// overrideActive is captured from readTarget at creation, not
+	// re-evaluated; it sits beside closeOnce to fill that field's padding.
+	overrideActive bool
+	closeErr       error
 }
 
 // toColumnInfo restates the adapter's column metadata in the public
@@ -65,30 +70,23 @@ func (i *cqlIter) Scan(dest ...any) bool {
 // Auto-refresh accounting sees every outcome except a caller-context error.
 // Only the first Close reports; later calls return the same error.
 func (i *cqlIter) Close() error {
-	i.closeOnce.Do(func() { i.closeErr = i.closeAndReport() })
+	i.closeOnce.Do(func() { i.closeErr = i.report(i.iter.Close()) })
 
 	return i.closeErr
-}
-
-func (i *cqlIter) closeAndReport() error {
-	err := i.iter.Close()
-	i.report(err)
-
-	return err
 }
 
 // endFromScanner ends the iterator on behalf of a Scanner consumer, whose
 // Err has already closed the driver iterator.
 //
 // It shares closeOnce with Close, so the everyday idiom — a Scanner loop
-// under a deferred Close — reports the read exactly once, and a Close that
+// under a deferred Close — reports the read exactly once, and whichever of
+// the two ends the read first decides the error both return: a Close that
 // follows returns the error the Scanner already saw rather than closing the
 // driver iterator a second time.
-func (i *cqlIter) endFromScanner(err error) {
-	i.closeOnce.Do(func() {
-		i.closeErr = err
-		i.report(err)
-	})
+func (i *cqlIter) endFromScanner(err error) error {
+	i.closeOnce.Do(func() { i.closeErr = i.report(err) })
+
+	return i.closeErr
 }
 
 // report releases the leg context, observes how long the read took, and
@@ -100,12 +98,30 @@ func (i *cqlIter) endFromScanner(err error) {
 // constructor fetched plus every later page it drained — because that is
 // the interval an iterator occupies a cluster's connection for.
 // A bounded first page has already observed its own leg instead.
-func (i *cqlIter) report(err error) {
+//
+// It returns the error the caller gets (see callerErr); the outcome is
+// recorded with this cluster's own error.
+func (i *cqlIter) report(err error) error {
 	i.finishFirstPage()
 	if !i.startedAt.IsZero() {
 		i.client.config.Metrics.ObserveReadDuration(i.cluster, time.Since(i.startedAt).Seconds())
 	}
-	i.client.health.iterClosed(i.holder, i.cluster, classifyReadErr(i.ctx, err), err, i.overrideActive)
+	kind := classifyReadErr(i.ctx, err)
+	i.client.health.iterClosed(i.holder, i.cluster, kind, err, i.overrideActive)
+
+	return i.callerErr(kind, err)
+}
+
+// callerErr returns the error the caller gets for err, of kind.
+// For an iterator whose first page failed over, a read error is paired with
+// the leg that failed over, as tryFallbackCluster pairs a Scan's;
+// any other error is returned as it is.
+func (i *cqlIter) callerErr(kind readErrKind, err error) error {
+	if i.priorLegErr != nil && kind.isReadError() {
+		return dualReadError(i.client.alternativeCluster(i.cluster), i.priorLegErr, err)
+	}
+
+	return err
 }
 
 // finishFirstPage releases the leg context the first page ran under,
@@ -195,8 +211,12 @@ func (i *cqlIter) MapScan(m map[string]any) bool {
 	return i.iter.MapScan(m)
 }
 
+// SliceMap drains the iterator into rows. It reports nothing: Close still
+// ends the read, and its error is paired the way Close pairs it.
 func (i *cqlIter) SliceMap() ([]map[string]any, error) {
-	return i.iter.SliceMap()
+	rows, err := i.iter.SliceMap()
+
+	return rows, i.callerErr(classifyReadErr(i.ctx, err), err)
 }
 
 // PageState returns the token for resuming this iteration. When more pages
@@ -242,10 +262,10 @@ func (s *cqlScanner) Scan(dest ...any) error {
 	return s.scanner.Scan(dest...)
 }
 
-// Err returns the iterator's error and ends the read with it: the outcome
-// reaches the read strategy, the failover policy and auto-refresh exactly
-// as it does from Close, and the leg context the first page ran under is
-// released.
+// Err ends the read with the iterator's error and returns what Close
+// returns for it: the outcome reaches the read strategy, the failover
+// policy and auto-refresh exactly as it does from Close, and the leg
+// context the first page ran under is released.
 //
 // Reporting from here is what keeps a Scanner consumer's cluster failures
 // visible. Without it a caller that drains with Scanner and never calls
@@ -260,10 +280,7 @@ func (s *cqlScanner) Scan(dest ...any) error {
 // dereference it unguarded on the next call, so asking twice would panic
 // rather than repeat an answer.
 func (s *cqlScanner) Err() error {
-	s.errOnce.Do(func() {
-		s.err = s.scanner.Err()
-		s.owner.endFromScanner(s.err)
-	})
+	s.errOnce.Do(func() { s.err = s.owner.endFromScanner(s.scanner.Err()) })
 
 	return s.err
 }
