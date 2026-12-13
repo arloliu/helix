@@ -802,8 +802,8 @@ func TestNATSBackend_EachBackgroundLoopOfEachClusterTicksOnItsOwn(t *testing.T) 
 		consumer := &fakeFetchConsumer{batches: []jetstream.MessageBatch{
 			trackedBatch(trackedMsg(t, i, uint64(i+1), history.events)),
 		}}
-		b.replayer.consumers[workerConsumerName("high", cluster)] = consumer
-		b.replayer.consumers[workerConsumerName("low", cluster)] = consumer
+		b.replayer.consumers[workerConsumerName("high", cluster)] = &cachedConsumer{consumer: consumer}
+		b.replayer.consumers[workerConsumerName("low", cluster)] = &cachedConsumer{consumer: consumer}
 	}
 	b.replayer.stream = &backlogStream{msgs: 1}
 	// A third of this AckWait is the housekeeping interval, so the interval cannot tell a cluster's two loops apart.
