@@ -4,12 +4,12 @@ title: Not-found folding
 description: Where a single-row read's not-found is produced, and which producers mark it as unconfirmed.
 tags: [root, reads, fallback-read, scan-verified, failover, not-found]
 status: draft
-generated: {by: "claude/fable-5-2", at: 2026-11-15T00:00:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-13T21:00:00Z}
 sources:
-  - {resource: read_path.go, digest: sha256:0107d2d942222297, revision: 8ce9252}
+  - {resource: read_path.go, digest: sha256:6c9e35af97f5dd13, revision: 7e95ea5}
   - {resource: slice_read.go, digest: sha256:c6400060a700096f, revision: 8ce9252}
   - {resource: scan_verified.go, digest: sha256:09cc1b2257b1f605, revision: 8ce9252}
-  - {resource: types/types.go, digest: sha256:80922c1b0e73bf9d, revision: 9416532}
+  - {resource: types/types.go, digest: sha256:53716f76c5f054fb, revision: 7e95ea5}
 ---
 
 # What it does
@@ -38,7 +38,10 @@ A not-found reaches the caller from one of six sites.
    and `opts.propagateAltErr` did not ask for it, so `ErrNotFoundUnconfirmed`.
 
 6. `tryFallbackCluster`: it runs after the selected cluster failed,
-   and a `readNotFound` from the failover cluster is replaced by `ErrNotFoundUnconfirmed`.
+   and `unconfirmedNotFound` marks a `readNotFound` from the failover cluster.
+   The bare sentinel becomes `ErrNotFoundUnconfirmed` itself;
+   a session's own error that wraps `ErrNotFound` is wrapped together with the marker, so `errors.As` still finds it.
+   Sites 4 and 5 never hold the selected cluster's error, so they return the marker alone.
 
 When the alternative itself answers not-found,
 the classification switch in `executeFallbackRead` returns that bare error.
@@ -71,12 +74,14 @@ so its not-found always went through `executeFallbackRead` or `tryFallbackCluste
 - Marking the drain-skip or the override fence makes every not-found during a planned drain retryable;
   the same table fails on its "alternative draining" and "alternative excluded by an override" cells.
 - Comparing an error to `types.ErrNotFound` with `==` inside the read path stops matching the marked cases.
+- Returning the marker alone from `tryFallbackCluster` drops a session's own error type from the chain;
+  `TestNotFoundUnconfirmed_FailoverKeepsTheSessionsOwnError` fails.
 
 # Where to look
 
 - selected-cluster not-found and the probe gate: `read_path.go` → `(*CQLClient).runPrimaryRead`
 - fence, drain-skip, veto and final fold: `read_path.go` → `(*CQLClient).executeFallbackRead`
-- failover not-found: `read_path.go` → `(*CQLClient).tryFallbackCluster`
+- failover not-found: `read_path.go` → `(*CQLClient).tryFallbackCluster`, `unconfirmedNotFound`
 - rejection erasing the marker: `read_path.go` → `(*CQLClient).rereadRejected`
 - classification: `read_path.go` → `classifyReadErr`
 - empty-drain synthesis and translation: `slice_read.go` → `(*cqlQuery).SliceMapContext`, `(*cqlQuery).SliceScanContext`

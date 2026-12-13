@@ -8,7 +8,7 @@ generated: {by: "claude/opus-5.5", at: 2026-12-13T15:45:00Z}
 sources:
   - {resource: replay/nats.go, digest: sha256:d85a606924f62246, revision: 81d0af0}
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
-  - {resource: replay/worker.go, digest: sha256:188a697a5027d295, revision: 06386a0}
+  - {resource: replay/worker.go, digest: sha256:c0f364f3158241d1, revision: 7e95ea5}
   - {resource: types/replay_consumer_metrics.go, digest: sha256:0ccf0c312c4b4764, revision: 06386a0}
   - {resource: mirror_dispatch.go, digest: sha256:492e175860792985, revision: 06386a0}
   - {resource: wiring.go, digest: sha256:18043cbe8cf7ddfb, revision: 06386a0}
