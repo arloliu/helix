@@ -652,8 +652,9 @@ func TestNATSBackend_TwoDeliveriesOfOneSequenceAreOneLeaseEntry(t *testing.T) {
 	awaitClosed(t, returned, "start must return once the worker is stopped")
 	all := history.complete()
 	settled := testEvent{kind: "ack", id: 0}
-	require.Less(t, slices.Index(all, testEvent{kind: "execute", id: 0}), slices.Index(all, testEvent{kind: "execute", id: 1}),
-		"both deliveries are executed, in the order they were fetched, in %v", all)
+	first, second := slices.Index(all, testEvent{kind: "execute", id: 0}), slices.Index(all, testEvent{kind: "execute", id: 1})
+	require.GreaterOrEqual(t, first, 0, "the first delivery is executed, in %v", all)
+	require.Less(t, first, second, "both deliveries are executed, in the order they were fetched, in %v", all)
 	for id := range 2 {
 		require.Equal(t, 1, countEvents(all, testEvent{kind: "progress", id: id}), "delivery %d is marked at the hand-over only, in %v", id, all)
 		require.Zero(t, marksAfter(t, all, settled, id), "no mark through delivery %d once the message is settled, in %v", id, all)

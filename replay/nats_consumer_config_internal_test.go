@@ -923,6 +923,31 @@ func TestNATSBackend_ConsumerCheckRunsWhileTheFetchLoopIsHeld(t *testing.T) {
 	}
 }
 
+// TestNATSBackend_ConsumerCheckRunsEveryThirtySeconds pins the interval the documentation quotes:
+// no check on a pass a nanosecond short of 30 seconds after the check at start, and one on the pass at 30 seconds.
+func TestNATSBackend_ConsumerCheckRunsEveryThirtySeconds(t *testing.T) {
+	const documented = 30 * time.Second
+	js := startNATSForTest(t)
+	r, stream := checkedReplayer(t, js, "EVERY-THIRTY")
+	b, _ := checkedBackend(t, r)
+	gateClosed(b)
+	seam, clock, stop := startChecking(t, b)
+	stream.awaitCheck(t, "the check at start")
+
+	clock.advance(documented - time.Nanosecond)
+	seam.tick(t, natsHousekeepingLoop, types.ClusterA)
+	// The loop takes a tick only after the pass before it has ended, so this one waits out the pass above.
+	seam.tick(t, natsHousekeepingLoop, types.ClusterA)
+	require.Empty(t, stream.reads, "no check before 30 seconds have passed")
+
+	clock.advance(time.Nanosecond)
+	seam.tick(t, natsHousekeepingLoop, types.ClusterA)
+	stream.awaitCheck(t, "the check 30 seconds after the one at start")
+
+	stop()
+	require.Empty(t, stream.reads, "two checks, and no other")
+}
+
 // TestNATSBackend_OverdueConsumerCheckRunsOnTheNextPass pins how the check keeps its schedule:
 // the interval is measured on the clock, from the start of the check before,
 // so a check that became due while a pass was held runs as soon as that pass lets it, and runs once.
