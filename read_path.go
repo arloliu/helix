@@ -853,7 +853,7 @@ func (c *CQLClient) tryFallbackCluster(
 	// error and the caller still sees what both legs returned.
 	kind := classifyReadErr(ctx, err)
 	if kind == readNotFound {
-		return types.ErrNotFoundUnconfirmed
+		return unconfirmedNotFound(err)
 	}
 	if !kind.isReadError() {
 		return err
@@ -862,6 +862,17 @@ func (c *CQLClient) tryFallbackCluster(
 	c.health.readFailed(holder, fallback, kind, err)
 
 	return dualReadError(rt.cluster, primaryErr, err)
+}
+
+// unconfirmedNotFound marks a not-found the cluster failed over to returned as unconfirmed.
+// A session's own error that wraps ErrNotFound stays in the chain, so errors.As still finds it;
+// the bare sentinel the bundled adapters return becomes ErrNotFoundUnconfirmed itself.
+func unconfirmedNotFound(err error) error {
+	if err == types.ErrNotFound { //nolint:errorlint // identity check: the bare sentinel carries nothing to keep
+		return types.ErrNotFoundUnconfirmed
+	}
+
+	return fmt.Errorf("%w: %w", types.ErrNotFoundUnconfirmed, err)
 }
 
 // announceFailover publishes the decision to retry a failed read on

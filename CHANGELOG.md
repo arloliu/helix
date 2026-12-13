@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or was vetoed by an open circuit breaker.
   It wraps `ErrNotFound`, so `IsNotFound` and `errors.Is(err, ErrNotFound)` still report true;
   a caller that must not take an unread row for a missing one checks `errors.Is(err, ErrNotFoundUnconfirmed)` first.
+  After a failover, a not-found the session returned as an error of its own that wraps `ErrNotFound`
+  stays in the chain, so `errors.As` still finds it.
   A draining alternative, one an `AllowedClusters` override excludes,
   and a read without FallbackRead still return a plain `ErrNotFound`.
   See the [FallbackRead Guide](docs/fallback-read.md#availability-semantics).

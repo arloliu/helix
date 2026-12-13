@@ -595,6 +595,8 @@ var (
 	// It wraps ErrNotFound: [IsNotFound] and errors.Is(err, ErrNotFound)
 	// report true for it, so a caller that does not care needs no change.
 	// A caller that does checks errors.Is(err, ErrNotFoundUnconfirmed) first.
+	// After a failover, a not-found the session returned as an error of its own that wraps ErrNotFound
+	// stays in the chain, so errors.As still finds it.
 	//
 	// It is not returned when Helix did not mean to ask the other cluster:
 	// a read without FallbackRead,

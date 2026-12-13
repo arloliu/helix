@@ -123,3 +123,54 @@ func TestNotFoundUnconfirmed_CallerContextEndedDuringSecondRead(t *testing.T) {
 	assert.NotErrorIs(t, err, types.ErrNotFound)
 	assert.Equal(t, int64(1), sb.scans.Load(), "the alternative was being read")
 }
+
+// sessionNotFoundError is a not-found error of a session's own; it wraps ErrNotFound, so Helix classifies it as a not-found.
+type sessionNotFoundError struct{ table string }
+
+func (e *sessionNotFoundError) Error() string { return "no row in " + e.table }
+func (e *sessionNotFoundError) Unwrap() error { return types.ErrNotFound }
+
+// TestNotFoundUnconfirmed_FailoverKeepsTheSessionsOwnError verifies that a not-found
+// the cluster failed over to returned keeps the session's own error in its chain once it is marked unconfirmed,
+// and that the bare sentinel the bundled adapters return becomes ErrNotFoundUnconfirmed itself.
+func TestNotFoundUnconfirmed_FailoverKeepsTheSessionsOwnError(t *testing.T) {
+	reads := map[string]func(ctx context.Context, q Query) error{
+		"Scan": func(ctx context.Context, q Query) error {
+			var v string
+
+			return q.ScanContext(ctx, &v)
+		},
+		"MapScan": func(ctx context.Context, q Query) error {
+			return q.MapScanContext(ctx, map[string]any{})
+		},
+	}
+	failover := func(t *testing.T, read func(ctx context.Context, q Query) error, notFound error) error {
+		t.Helper()
+		sa, sb := newReadProbeSession(), newReadProbeSession()
+		sa.setScan(func(context.Context) error { return errReadProbeCluster })
+		sb.setScan(func(context.Context) error { return notFound })
+		client := newReadProbeClient(t, sa, sb,
+			WithReadStrategy(policy.NewStickyRead(policy.WithPreferredCluster(ClusterA))))
+		err := read(t.Context(), client.Query("SELECT v FROM t"))
+		require.Equal(t, int64(1), sb.scans.Load(), "the read failed over")
+
+		return err
+	}
+
+	for method, read := range reads {
+		t.Run(method+"/session's own error", func(t *testing.T) {
+			err := failover(t, read, &sessionNotFoundError{table: "t"})
+
+			var own *sessionNotFoundError
+			require.ErrorAs(t, err, &own, "the session's error stays in the chain")
+			assert.Equal(t, "t", own.table)
+			assert.ErrorIs(t, err, ErrNotFoundUnconfirmed)
+			assert.ErrorIs(t, err, types.ErrNotFound)
+		})
+		t.Run(method+"/bare sentinel", func(t *testing.T) {
+			err := failover(t, read, types.ErrNotFound)
+
+			require.Same(t, ErrNotFoundUnconfirmed, err, "the bundled adapters' not-found becomes the sentinel itself")
+		})
+	}
+}
