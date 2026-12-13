@@ -200,7 +200,15 @@ ClusterWriteTimeout` rather than `MaxAttempts x ExecuteTimeout`.
 **Configuration validation:**
 
 - `NewMemoryWorker` and `NewNATSWorker` are compatibility constructors.
-    Invalid numeric options are normalized to defaults.
+    They replace an invalid option value with a usable one, which is not always the default:
+    a non-positive batch size, poll interval, retry delay, maximum retry delay, execute timeout or retry window takes its default,
+    a non-positive `WithMaxAttempts` becomes 1,
+    a `WithMaxRetryDelay` below `WithRetryDelay` is raised to it,
+    a retry policy other than `RetryBounded` or `RetryWhileRetained` becomes `RetryWhileRetained`,
+    and a negative `WithHighPriorityRatio` schedules 1:1.
+    Invalid cluster names are used as given.
+    They keep an invalid input, such as a nil execute function, as the error `Start` returns,
+    and `NewNATSWorker` does the same for `RetryBounded` on a replayer whose `WithMaxDeliver` is not positive.
 - `NewMemoryWorkerChecked` and `NewNATSWorkerChecked`
     return `error` (joined `*types.OptionError`) when constructor inputs
     or options are invalid.
