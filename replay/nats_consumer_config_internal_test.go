@@ -1572,3 +1572,39 @@ func TestNATSBackend_ConsumerCheckReportsToTheCollectorTheWorkerHolds(t *testing
 		require.Equal(t, reported(0, 1000, 0, 0), rec.last(types.PriorityLow))
 	})
 }
+
+// sliceHoldingStream hands out consumer handles of a type with a slice field, which == cannot compare,
+// as a JetStream wrapper may.
+type sliceHoldingStream struct{ jetstream.Stream }
+
+func (s sliceHoldingStream) CreateOrUpdateConsumer(ctx context.Context, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	consumer, err := s.Stream.CreateOrUpdateConsumer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return sliceHoldingConsumer{Consumer: consumer}, nil
+}
+
+type sliceHoldingConsumer struct {
+	jetstream.Consumer
+	_ []string
+}
+
+// TestNATSReplayer_ConsumerCheckComparesAHandleOfAnUncomparableType pins that the check tells a replaced handle by its cache entry
+// and never compares two handles: comparing two values of a type such as sliceHoldingConsumer panics,
+// and the check runs on the worker's housekeeping goroutine.
+func TestNATSReplayer_ConsumerCheckComparesAHandleOfAnUncomparableType(t *testing.T) {
+	js := startNATSForTest(t)
+	r := newTestReplayer(t, js, "UNCOMPARABLE", "UNCOMPARABLE")
+	r.stream = sliceHoldingStream{Stream: r.stream}
+	establish(t, r)
+	name, filter := r.workerConsumer(types.ClusterA, types.PriorityHigh)
+
+	var check consumerCheck
+	var err error
+	require.NotPanics(t, func() { check, err = r.checkConsumer(t.Context(), name, filter) })
+	require.NoError(t, err)
+	require.True(t, check.compared, "a handle the replayer still holds is compared")
+	require.Empty(t, check.differing)
+}

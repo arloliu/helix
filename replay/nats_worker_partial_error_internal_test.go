@@ -429,8 +429,13 @@ func payloadTestID(t *testing.T, payload types.ReplayPayload) int {
 // n.stream, so Dequeue/DequeueByPriority calls resolve entirely against the
 // fakes.
 func newReplayerWithFakeConsumers(consumers map[string]jetstream.Consumer) *NATSReplayer {
+	cache := make(map[string]*cachedConsumer, len(consumers))
+	for name, consumer := range consumers {
+		cache[name] = &cachedConsumer{consumer: consumer}
+	}
+
 	return &NATSReplayer{
-		consumers: consumers,
+		consumers: cache,
 		config:    NATSReplayerConfig{MaxDeliver: 5},
 	}
 }

@@ -177,7 +177,7 @@ type NATSReplayer struct {
 	js        jetstream.JetStream
 	stream    jetstream.Stream
 	config    NATSReplayerConfig
-	consumers map[string]jetstream.Consumer
+	consumers map[string]*cachedConsumer
 	// closed is set by Close, under mu, and read without it,
 	// so a call that only needs to know whether the replayer is closed does not wait for a consumer creation.
 	closed atomic.Bool
@@ -211,6 +211,13 @@ type NATSReplayer struct {
 
 // NATSReplayerOption configures a NATSReplayer.
 type NATSReplayerOption func(*NATSReplayerConfig)
+
+// cachedConsumer is a consumer handle as the replayer's cache holds it.
+// The cache holds a pointer to it, so checkConsumer can tell a handle that was replaced by the entry's identity:
+// comparing two jetstream.Consumer values panics when their type cannot be compared, as a wrapper's may not be.
+type cachedConsumer struct {
+	consumer jetstream.Consumer
+}
 
 // streamInfoLock is a mutex whose wait ends with the waiter's context.
 // Its zero value is unlocked, so a replayer built as a struct literal needs no setup.
@@ -631,7 +638,7 @@ func NewNATSReplayer(js jetstream.JetStream, opts ...NATSReplayerOption) (*NATSR
 		js:        js,
 		stream:    stream,
 		config:    config,
-		consumers: make(map[string]jetstream.Consumer),
+		consumers: make(map[string]*cachedConsumer),
 	}, nil
 }
 
@@ -921,10 +928,10 @@ func (n *NATSReplayer) getOrCreateConsumer(
 	filterSubjects ...string,
 ) (jetstream.Consumer, error) {
 	n.mu.RLock()
-	consumer, ok := n.consumers[consumerName]
+	cached, ok := n.consumers[consumerName]
 	n.mu.RUnlock()
 	if ok {
-		return consumer, nil
+		return cached.consumer, nil
 	}
 
 	n.mu.Lock()
@@ -934,20 +941,20 @@ func (n *NATSReplayer) getOrCreateConsumer(
 	if n.closed.Load() {
 		return nil, types.ErrSessionClosed
 	}
-	if consumer, ok = n.consumers[consumerName]; ok {
-		return consumer, nil
+	if cached, ok = n.consumers[consumerName]; ok {
+		return cached.consumer, nil
 	}
 
 	cfg, err := n.consumerConfig(consumerName, filterSubjects...)
 	if err != nil {
 		return nil, err
 	}
-	consumer, err = n.stream.CreateOrUpdateConsumer(ctx, cfg)
+	consumer, err := n.stream.CreateOrUpdateConsumer(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("helix: failed to create consumer: %w", err)
 	}
 
-	n.consumers[consumerName] = consumer
+	n.consumers[consumerName] = &cachedConsumer{consumer: consumer}
 
 	return consumer, nil
 }
