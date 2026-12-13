@@ -446,6 +446,12 @@ for replay workers. It automatically handles:
 It does not consult the client's replay gate.
 Give the worker `replay.WithClusterGate(client.ReplayAllowed)`, as the patterns above do,
 so replay waits while the client sees a cluster as draining or degraded or its `WithReplayGate` predicate refuses it.
+A worker built after the client gets nothing from it, where a worker passed to `WithReplayWorker` gets three things:
+give it `replay.WithWorkerMetrics` with the client's collector, or its replay metrics go nowhere,
+and `replay.WithWorkerClusterNames`, or its log lines name the clusters A and B.
+The third, the client's event dispatcher, is not exported:
+a NATS worker with `WithEvictionWatch` delivers its `EventReplayEvicted` events to your `WithOnClusterEvent` handler
+only through an emitter you give its `SetEventEmitter` before `Start`.
 
 **When to use DefaultExecuteFunc:**
 - All patterns (embedded worker or dedicated service)
