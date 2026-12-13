@@ -88,9 +88,9 @@ func TestNotFoundUnconfirmed_SingleRowReads(t *testing.T) {
 				require.ErrorIs(t, err, types.ErrNotFound, "every case is still a not-found")
 				assert.True(t, types.IsNotFound(err))
 				if tt.wantUnconfirmed {
-					assert.ErrorIs(t, err, types.ErrNotFoundUnconfirmed)
+					assert.ErrorIs(t, err, ErrNotFoundUnconfirmed)
 				} else {
-					assert.NotErrorIs(t, err, types.ErrNotFoundUnconfirmed)
+					assert.NotErrorIs(t, err, ErrNotFoundUnconfirmed)
 				}
 				assert.Equal(t, int64(1), sa.scans.Load(), "the selected cluster is read once")
 				assert.Equal(t, tt.wantReadsB, sb.scans.Load(), "reads on the alternative")
