@@ -667,9 +667,12 @@ func (r *degradedWriteReporter) holdsReplay(cluster ClusterID) bool {
 //
 // Example:
 //
-//	// Built after the client:
+//	// Built after the client, which injects nothing into it
+//	// (see docs/replay-system.md for what it misses):
 //	worker := replay.NewMemoryWorker(replayer, client.DefaultExecuteFunc(),
 //	    replay.WithClusterGate(client.ReplayAllowed),
+//	    replay.WithWorkerMetrics(collector),   // the client's collector
+//	    replay.WithWorkerClusterNames(names), // the client's cluster names
 //	)
 //
 //	// Supplied through WithReplayWorker:
