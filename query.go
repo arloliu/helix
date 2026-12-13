@@ -296,6 +296,8 @@ func (q *cqlQuery) Iter() Iter {
 // call is a read leg like any other, bounded by that timeout, counted
 // against the cluster that owns it, and eligible for one attempt on the
 // alternative when the leg expires and the failover gating allows it.
+// An iterator that moved this way and then fails returns a
+// [types.DualClusterError] holding both clusters' errors, as a Scan does.
 // The pages the caller drains afterwards run on the caller's own context,
 // so the leg deadline never cuts a drain short.
 //

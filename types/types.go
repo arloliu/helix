@@ -680,6 +680,9 @@ func (e *ClusterError) Unwrap() error {
 
 // DualClusterError represents failures from both clusters.
 //
+// For a read it means the read failed over and the alternative failed too;
+// each field holds its own cluster's error.
+//
 // For a write it means no cluster confirmed the write,
 // and Helix does not replay it.
 // It does not mean no cluster applied it:

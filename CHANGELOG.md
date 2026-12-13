@@ -236,6 +236,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   built the other way round, the `RetryBounded` worker is refused.
   Workers on different replayers, in one process or several, are not affected.
   See [Retry Policies](docs/replay-system.md#retry-policies).
+- **An iterator whose first page failed over returns both clusters' errors when the alternative then fails.**
+  With `WithClusterReadTimeout`, a first page that expires is fetched from the other cluster.
+  When that iterator's `Close()`, `Scanner().Err()` or `SliceMap()` then returns a cluster error or a rejected statement,
+  the caller gets a `*types.DualClusterError` pairing the first cluster's `ErrClusterTimeout` with it, as a failing `Scan` does,
+  so `errors.Is` now matches `ErrBothClustersFailed` and `ErrClusterTimeout` there;
+  it used to be the alternative's error alone.
+  A caller-context error is still returned on its own, and what each cluster records is unchanged.
+  `Scanner().Err()` called after `Close()` now returns the error `Close()` returned.
 
 ### Fixed
 

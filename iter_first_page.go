@@ -205,6 +205,8 @@ func (q *cqlQuery) iterFirstPage(ctx context.Context, rt readTarget) Iter {
 
 	altIter, altKind, altErr := q.firstPageLeg(ctx, fallback, rt.snap.active)
 	if altKind == readOK {
+		altIter.priorLegErr = err
+
 		return altIter
 	}
 	// An alternative leg the caller's own context ended reports nothing,
@@ -227,11 +229,11 @@ func (q *cqlQuery) iterFirstPage(ctx context.Context, rt readTarget) Iter {
 // observation hub unless the caller's own context ended first.
 //
 // Returns:
-//   - Iter: The iterator to hand the caller, or nil when the leg lost
+//   - *cqlIter: The iterator to hand the caller, or nil when the leg lost
 //   - readErrKind: readOK, readCtxErr for a caller that gave up, or
 //     readClusterErr for a leg the deadline ended
 //   - error: nil on readOK, the caller's error, or [types.ErrClusterTimeout]
-func (q *cqlQuery) firstPageLeg(ctx context.Context, cluster ClusterID, overrideActive bool) (Iter, readErrKind, error) {
+func (q *cqlQuery) firstPageLeg(ctx context.Context, cluster ClusterID, overrideActive bool) (*cqlIter, readErrKind, error) {
 	holder := q.client.holderFor(cluster)
 	query := holder.s.Query(q.statement, q.values...)
 	query = q.applyConfig(query)

@@ -1296,6 +1296,84 @@ func TestIterFirstPage_ScannerErrThenCloseReportsOneCleanRead(t *testing.T) {
 	require.Empty(t, h.policy.RecordFailureCalls)
 }
 
+// failedOverIter opens an iterator whose first page fails over from A,
+// which never answers inside the leg deadline, to B, whose iterator ends
+// with altErr.
+func failedOverIter(ctx context.Context, t *testing.T, altErr error) (Iter, *iterTestClient) {
+	t.Helper()
+	sb := newFirstPageSession(iterAnswers)
+	sb.closeErr = altErr
+	h := newIterTestClient(t, newFirstPageSession(iterHangs), sb)
+
+	return h.query().IterContext(ctx), h
+}
+
+// A failed-over iterator pairs its error with the leg that failed over only
+// for the caller: B's session records B's own error, which is what a
+// SessionRefresher is handed.
+func TestIterFirstPage_FailedOverCloseRecordsTheAlternativesOwnError(t *testing.T) {
+	iter, h := failedOverIter(t.Context(), t, errUnreachableForTest)
+
+	require.Error(t, iter.Close())
+
+	lastErr := h.client.statsForCluster(ClusterB).lastErr.Load()
+	require.NotNil(t, lastErr, "B's failure counts toward its refresh")
+	require.Equal(t, errUnreachableForTest, *lastErr)
+}
+
+// A caller that gives up while draining a failed-over iterator gets its own
+// context error from Close, not a two-cluster error:
+// the read failing over is not what ended it.
+func TestIterFirstPage_FailedOverCallerContextAtCloseStaysBare(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	iter, _ := failedOverIter(ctx, t, context.Canceled)
+	cancel()
+
+	require.Equal(t, context.Canceled, iter.Close())
+}
+
+// SliceMap's error on a failed-over iterator carries both legs, as Close's
+// does, and reports nothing: Close still ends the read once.
+func TestIterFirstPage_FailedOverSliceMapPairsItsError(t *testing.T) {
+	iter, h := failedOverIter(t.Context(), t, errors.New("cluster B gave up mid-stream"))
+
+	_, err := iter.SliceMap()
+
+	var dual *types.DualClusterError
+	require.ErrorAs(t, err, &dual)
+	require.ErrorIs(t, dual.ErrorA, types.ErrClusterTimeout)
+	require.Equal(t, []ClusterID{ClusterA}, h.policy.RecordFailureCalls, "SliceMap ends nothing")
+	require.ErrorAs(t, iter.Close(), &dual)
+	require.Equal(t, []ClusterID{ClusterA, ClusterB}, h.policy.RecordFailureCalls)
+}
+
+// Scanner().Err() and Close end a failed-over read the same way, whichever
+// the caller calls first: one two-cluster error from both, reported once.
+func TestIterFirstPage_FailedOverScannerErrAgreesWithClose(t *testing.T) {
+	errB := errors.New("cluster B gave up mid-stream")
+	for _, errFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("Err first %v", errFirst), func(t *testing.T) {
+			iter, h := failedOverIter(t.Context(), t, errB)
+			scanner := iter.Scanner()
+			for scanner.Next() {
+			}
+
+			first, second := scanner.Err, iter.Close
+			if !errFirst {
+				first, second = iter.Close, scanner.Err
+			}
+			err := first()
+
+			var dual *types.DualClusterError
+			require.ErrorAs(t, err, &dual)
+			require.ErrorIs(t, dual.ErrorA, types.ErrClusterTimeout)
+			require.Same(t, dual, second())
+			require.Equal(t, []ClusterID{ClusterA, ClusterB}, h.policy.RecordFailureCalls,
+				"each leg is reported once")
+		})
+	}
+}
+
 func TestIterFirstPage_ClosedClientAndResolveErrorArmNothing(t *testing.T) {
 	t.Run("a closed client", func(t *testing.T) {
 		sa := newFirstPageSession(iterAnswers)

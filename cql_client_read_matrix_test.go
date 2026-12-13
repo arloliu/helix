@@ -729,10 +729,11 @@ func TestFailoverAlternativeRejectsStatement(t *testing.T) {
 
 // An iterator whose first page fails over reaches the alternative's
 // rejection at Close, not on the leg: the driver hands back an iterator
-// rather than an error, so the alternative's first page wins and the
-// rejection is the caller's whole error.
-// It is counted once on the alternative and nowhere else, exactly as it is
-// on a Scan.
+// rather than an error, so the alternative's first page wins.
+// The caller still sees both legs, as it does on a Scan:
+// the primary's leg timeout, which moved the read, and the rejection.
+// The rejection is counted once on the alternative and nowhere else,
+// exactly as it is on a Scan.
 func TestIterFailoverAlternativeRejectsStatement(t *testing.T) {
 	// The primary never answers inside the leg deadline, so the iterator's
 	// first page fails over.
@@ -741,10 +742,13 @@ func TestIterFailoverAlternativeRejectsStatement(t *testing.T) {
 
 	obs, err := observeSessions(t, entryIter, outcomeStatementErr, modeLegTimeout, primary, alternative)
 
-	require.ErrorIs(t, err, types.ErrStatementRejected)
+	var dual *types.DualClusterError
+	require.ErrorAs(t, err, &dual)
+	require.ErrorIs(t, dual.ErrorA, types.ErrClusterTimeout, "the primary's leg timeout is the selected cluster's error")
+	require.ErrorIs(t, dual.ErrorB, types.ErrStatementRejected)
 	require.ErrorIs(t, err, errStatementDriver, "the driver error must stay in the chain")
 	require.Equal(t, readObservation{
-		err:          errStatement,
+		err:          errDual,
 		served:       ClusterA,
 		altContacted: true,
 		readTotal:    []ClusterID{ClusterA, ClusterB},
@@ -752,5 +756,30 @@ func TestIterFailoverAlternativeRejectsStatement(t *testing.T) {
 		failures:     []ClusterID{ClusterA},
 		onFailure:    []ClusterID{ClusterA},
 		healthFail:   []ClusterID{ClusterA},
+	}, obs)
+}
+
+// An iterator whose first page failed over and whose alternative then fails
+// at Close carries both legs, the primary's leg timeout first.
+// Close records only the alternative's failure, as it does without the pair.
+func TestIterFailoverAlternativeFailsAtClose(t *testing.T) {
+	primary := scriptSession(entryIter, outcomeClusterErr, modeLegTimeout)
+	alternative := &matrixSession{iterErr: errMatrixCluster}
+
+	obs, err := observeSessions(t, entryIter, outcomeClusterErr, modeLegTimeout, primary, alternative)
+
+	var dual *types.DualClusterError
+	require.ErrorAs(t, err, &dual)
+	require.ErrorIs(t, dual.ErrorA, types.ErrClusterTimeout)
+	require.ErrorIs(t, dual.ErrorB, errMatrixCluster)
+	require.Equal(t, readObservation{
+		err:          errDual,
+		served:       ClusterA,
+		altContacted: true,
+		readTotal:    []ClusterID{ClusterA, ClusterB},
+		readErrors:   []ClusterID{ClusterA, ClusterB},
+		failures:     []ClusterID{ClusterA, ClusterB},
+		onFailure:    []ClusterID{ClusterA, ClusterB},
+		healthFail:   []ClusterID{ClusterA, ClusterB},
 	}, obs)
 }
