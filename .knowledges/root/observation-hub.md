@@ -4,17 +4,17 @@ title: Observation hub
 description: How every health observation reaches the read strategy, failover policy, latency recorder, and session-liveness stats in one fixed order.
 tags: [root, reads, writes, auto-refresh, failover]
 status: draft
-generated: {by: "claude/fable-5.2", at: 2026-11-14T00:00:00Z}
+generated: {by: "claude/opus-5.5", at: 2026-12-14T00:00:00Z}
 sources:
   - {resource: health.go, digest: sha256:7ad4310eb455affe, revision: 6d03193}
   - {resource: cql_client.go, digest: sha256:a5f7a894a7a06b54, revision: 6d03193}
   - {resource: wiring.go, digest: sha256:2a45597c773673f7, revision: 313852e}
   - {resource: read_path.go, digest: sha256:6c9e35af97f5dd13, revision: 7e95ea5}
   - {resource: write_path.go, digest: sha256:7be28d0c3c60adc1, revision: 6d03193}
-  - {resource: query.go, digest: sha256:c1b63694c2c76804, revision: d5ce724}
+  - {resource: query.go, digest: sha256:12c72fda17d7c0c0, revision: 3298911}
   - {resource: batch.go, digest: sha256:a9366edcea826149, revision: 6d03193}
-  - {resource: iter.go, digest: sha256:cb911e5593663158, revision: 6d03193}
-  - {resource: iter_first_page.go, digest: sha256:0734e740a7a5ede1, revision: 6d03193}
+  - {resource: iter.go, digest: sha256:1f3701bda11d2767, revision: 3298911}
+  - {resource: iter_first_page.go, digest: sha256:bef531a5011b9bb6, revision: 3298911}
   - {resource: session_lifecycle.go, digest: sha256:c684f1f0570943c4, revision: 9416532}
   - {resource: scan_verified.go, digest: sha256:09cc1b2257b1f605, revision: d5ce724}
 ---
@@ -95,6 +95,8 @@ Classification runs at the call site, never in the hub:
 `classifyReadErr` for a read, `classifyWriteLeg` for a single-cluster or deferred write leg,
 and `writeLegState.classify`, called from `reportWriteLegs`, for a dual-write leg.
 The hub receives the kind and the original error.
+That holds for an iterator whose first page failed over too:
+`iterClosed` hears the alternative's own error, and only the caller's error pairs it with the leg that failed over (`callerErr`).
 
 # Invariants
 
