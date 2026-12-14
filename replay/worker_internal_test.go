@@ -374,7 +374,7 @@ func gatedDepthReader(stream jetstream.Stream) *natsBackend {
 	WithClusterGate(func(types.ClusterID) bool { return false })(&cfg)
 
 	return &natsBackend{
-		replayer:    &NATSReplayer{stream: stream},
+		replayer:    &NATSReplayer{stream: stream, config: NATSReplayerConfig{SubjectPrefix: DefaultNATSReplayerConfig().SubjectPrefix}},
 		config:      &cfg,
 		backoffWait: func(time.Duration) <-chan time.Time { return nil }, // never fires; the test stops the worker
 		loopTicks:   newTickSeam().ticks,
@@ -513,6 +513,7 @@ func TestNATSBackend_ReadsDepthWhileTheFetchLoopIsBusy(t *testing.T) {
 				workerConsumerName("low", types.ClusterA):  consumer,
 			})
 			replayer.stream = &backlogStream{msgs: 3}
+			replayer.config.SubjectPrefix = DefaultNATSReplayerConfig().SubjectPrefix
 
 			gauge := newDepthGauge()
 			cfg := newTestNATSBackendConfig()
