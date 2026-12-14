@@ -8,7 +8,8 @@ import (
 	"github.com/tinylib/msgp/msgp"
 )
 
-//go:generate go run -modfile=../linter.go.mod github.com/tinylib/msgp -unexported -file $GOFILE
+// The generator version matches the msgp runtime that go.mod requires.
+//go:generate go run github.com/tinylib/msgp@v1.6.4 -unexported -file $GOFILE
 
 // File-wide default decode cap for generated slice and []byte fields, later ones included; msgp.Raw fields are not capped.
 //msgp:limit arrays:65535

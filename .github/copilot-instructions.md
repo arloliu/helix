@@ -15,7 +15,7 @@ Helix is a high-availability dual-database client library designed to support "S
 - **QoS & Priority:** Support for high-priority (critical) and low-priority (best-effort) writes
 
 **Project Details:**
-- **Language:** Go >=1.25.0
+- **Language:** Go >=1.26.0
 - **Module:** github.com/arloliu/helix
 - **Project Structure:**
   ```
