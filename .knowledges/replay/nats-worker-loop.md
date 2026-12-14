@@ -7,7 +7,7 @@ status: draft
 generated: {by: "claude/opus-5.5", at: 2026-12-13T00:00:00Z}
 sources:
   - {resource: replay/nats_worker.go, digest: sha256:cea1f8f235f6bec3, revision: 06386a0}
-  - {resource: replay/nats.go, digest: sha256:de2c06c3e37bf71d, revision: 2744723}
+  - {resource: replay/nats.go, digest: sha256:1bbc86aa25899ccd, revision: 348105a}
   - {resource: replay/worker.go, digest: sha256:c0f364f3158241d1, revision: 7e95ea5}
   - {resource: replay/validation.go, digest: sha256:c187cd7d5d6ad39d, revision: 2075478}
 ---
@@ -144,6 +144,8 @@ so a tick that was already waiting when `Stop` arrived starts nothing.
 A pass is a list of steps, each read under its own deadline.
 It has two.
 `reportDepth` runs on every pass, under five seconds, and sets the queue depth gauge when the read succeeds;
+the depth is the stream's count of the cluster's high and low priority subjects only (`clusterDepth`),
+so another subject of a bound stream with the same `{prefix}.*.{cluster}` shape is not counted;
 a depth of zero also resets the cluster's oldest-age gauge, which nothing else resets:
 the fetch loop sets that gauge when it takes a message and leaves it alone on an empty fetch and on a gated pass.
 The same read then releases the dead-letter counts below the stream's first sequence
