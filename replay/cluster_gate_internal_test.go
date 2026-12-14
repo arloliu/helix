@@ -120,6 +120,51 @@ func TestNATSBackend_HoldsFetchedBatchWhileGated(t *testing.T) {
 	require.Equal(t, []int{0, 0, 0}, progress, "the hold loop sends no mark")
 }
 
+// TestNATSBackend_HeldBatchAsksTheGateEveryPollInterval pins that a batch held behind a closed gate
+// waits PollInterval between gate calls, also when PollInterval is longer than a third of AckWait:
+// the lease keeps the batch in progress, so the hold has no reason to wake sooner.
+func TestNATSBackend_HeldBatchAsksTheGateEveryPollInterval(t *testing.T) {
+	var mu sync.Mutex
+	progress := make([]int, 1)
+	var naks atomic.Int32
+	msgs := gatedNATSMessages(1, &progress, &naks, &mu)
+
+	var open atomic.Bool
+	cfg := newTestNATSBackendConfig()
+	cfg.PollInterval = 10 * time.Second
+	WithClusterGate(func(types.ClusterID) bool { return open.Load() })(&cfg)
+	waits := make(chan time.Duration, 1)
+	ticks := make(chan time.Time)
+	b := &natsBackend{
+		replayer: &NATSReplayer{config: NATSReplayerConfig{AckWait: 3 * time.Second}},
+		config:   &cfg,
+		execute:  func(context.Context, types.ReplayPayload) error { return nil },
+		stopCh:   make(chan struct{}),
+		backoffWait: func(d time.Duration) <-chan time.Time {
+			waits <- d
+
+			return ticks
+		},
+	}
+
+	done := make(chan struct{})
+	go func() { b.processMessages(t.Context(), msgs, false); close(done) }()
+
+	select {
+	case d := <-waits:
+		require.Equal(t, 10*time.Second, d, "the hold waits PollInterval, not a third of AckWait")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held batch never waited on the gate")
+	}
+	open.Store(true)
+	ticks <- time.Time{}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the batch did not finish after the gate opened")
+	}
+}
+
 // TestNATSBackend_OpenGateReleasesWholeBatchWithoutPolling proves that a
 // gate found open releases every remaining message straight away: only the
 // held message waits on a poll, and the rest of the batch is not made to
