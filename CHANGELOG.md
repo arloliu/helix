@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`NATSReplayer.PendingByCluster` and the NATS worker's queue depth count replay messages only.**
+  They counted every subject matching `{prefix}.*.{cluster}`,
+  so on a bound stream that also holds other messages of that shape, such as `{prefix}.audit.A`,
+  the count stayed above zero after every replay message was settled,
+  and `{prefix}_replay_oldest_age_seconds`, which the worker resets only at a depth of zero, was never reset.
+  They now count the cluster's high and low priority subjects and no other.
+  A replayer that manages its own stream was affected only if something else published to its subjects.
+
 ## [1.13.0] — 2026-12-14
 
 ### Security

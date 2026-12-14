@@ -1977,11 +1977,10 @@ func (n *NATSReplayer) clusterDepth(ctx context.Context, cluster types.ClusterID
 		return 0, nil, err
 	}
 
-	total := uint64(0)
-	for _, count := range info.State.Subjects {
-		total += count
-	}
-	depth, err := msgsToInt(total)
+	// A bound stream can hold other subjects of the same shape, so only the two replay subjects are counted.
+	_, high := n.workerConsumer(cluster, types.PriorityHigh)
+	_, low := n.workerConsumer(cluster, types.PriorityLow)
+	depth, err := msgsToInt(info.State.Subjects[high] + info.State.Subjects[low])
 
 	return depth, info, err
 }

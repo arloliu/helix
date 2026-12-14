@@ -14,6 +14,9 @@ import (
 // whose subjects also hold messages that are not replay messages, here "p.audit.A",
 // neither reports such a message as corrupt nor removes it from the stream,
 // and still returns the replay messages of both priorities.
+// It also pins that PendingByCluster, which the worker's depth read shares, does not count that message:
+// counting it kept the depth above zero after every replay message was settled,
+// so the worker's oldest-age gauge was never reset.
 func TestNATSReplayer_DequeueLeavesOtherSubjectsOfABoundStream(t *testing.T) {
 	js := startNATSForTest(t)
 	_, err := js.CreateStream(t.Context(), jetstream.StreamConfig{
@@ -33,6 +36,9 @@ func TestNATSReplayer_DequeueLeavesOtherSubjectsOfABoundStream(t *testing.T) {
 	low.Priority = types.PriorityLow
 	require.NoError(t, r.Enqueue(t.Context(), high))
 	require.NoError(t, r.Enqueue(t.Context(), low))
+	pending, err := r.PendingByCluster(t.Context(), types.ClusterA)
+	require.NoError(t, err)
+	require.Equal(t, 2, pending, "both priorities, and not the audit record")
 
 	msgs, err := r.Dequeue(t.Context(), types.ClusterA, 10)
 
@@ -49,6 +55,9 @@ func TestNATSReplayer_DequeueLeavesOtherSubjectsOfABoundStream(t *testing.T) {
 	// so once both have landed the count no longer moves.
 	require.Eventually(t, func() bool { return streamMsgs(t, js, "admin") <= 1 }, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, uint64(1), streamMsgs(t, js, "admin"), "only the audit record should remain")
+	pending, err = r.PendingByCluster(t.Context(), types.ClusterA)
+	require.NoError(t, err)
+	require.Zero(t, pending, "the audit record is not replay backlog")
 }
 
 // TestNATSReplayer_DequeueRewritesAnEarlierWildcardConsumer pins that Dequeue
