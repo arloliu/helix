@@ -8,7 +8,7 @@ generated: {by: "claude/opus-5.5", at: 2026-12-11T00:00:00Z}
 sources:
   - {resource: replay/nats.go, digest: sha256:de2c06c3e37bf71d, revision: 2744723}
   - {resource: replay/validation.go, digest: sha256:c187cd7d5d6ad39d, revision: 2075478}
-  - {resource: replay/nats_message.go, digest: sha256:a9312062783e2571, revision: 9416532}
+  - {resource: replay/nats_message.go, digest: sha256:969092f02fd7f6fa, revision: 7507119}
   - {resource: replay/memory.go, digest: sha256:f812af869ea0cfe9, revision: 9416532}
 ---
 

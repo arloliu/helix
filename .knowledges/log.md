@@ -245,3 +245,8 @@
   and that only the error the caller gets pairs it with the leg that failed over.
   [Not-found folding](/root/not-found-folding.md) refreshes the `types/types.go` digest only;
   the edit is the `DualClusterError` Godoc's read sentence, which that entry does not describe.
+
+## 2026-12-14
+
+* **Update**: [Argument encoding](/replay/argument-encoding.md) refreshes the `replay/nats_message.go` digest only;
+  the edit is the `go:generate` line, which now runs msgp by version instead of through a separate modfile.
