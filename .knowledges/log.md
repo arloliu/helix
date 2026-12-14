@@ -250,3 +250,8 @@
 
 * **Update**: [Argument encoding](/replay/argument-encoding.md) refreshes the `replay/nats_message.go` digest only;
   the edit is the `go:generate` line, which now runs msgp by version instead of through a separate modfile.
+* **Update**: [NATS worker loop](/replay/nats-worker-loop.md) records that the depth read counts only the cluster's high and low priority subjects,
+  so another subject of a bound stream with the same shape no longer holds the depth, and with it the oldest-age gauge, above zero.
+  [NATS poison budget](/replay/nats-poison-budget.md), [Argument encoding](/replay/argument-encoding.md),
+  [NATS stream ownership](/replay/nats-stream-ownership.md) and [NATS consumers](/replay/nats-consumers.md)
+  refresh the `replay/nats.go` digest only.
