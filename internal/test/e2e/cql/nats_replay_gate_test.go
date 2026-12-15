@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,6 +156,7 @@ func TestS1c_PauseB_GatedNATSReplayWaitsForRecovery(t *testing.T) {
 
 			// 2. Start the gated worker and see it refuse B.
 			log := &gateLog{}
+			refusedThrice := make(chan struct{})
 			gate := func(cluster htypes.ClusterID) bool {
 				allowed := client.ReplayAllowed(cluster)
 				if cluster != htypes.ClusterB {
@@ -164,10 +166,15 @@ func TestS1c_PauseB_GatedNATSReplayWaitsForRecovery(t *testing.T) {
 					log.add(gatePermits)
 				} else {
 					log.add(gateRefused)
+					if log.count(gateRefused) == 3 { // B's gate is asked from one goroutine only
+						close(refusedThrice)
+					}
 				}
 
 				return allowed
 			}
+			var successes atomic.Int64
+			drained := make(chan struct{})
 			execute := client.DefaultExecuteFunc()
 			worker := replay.NewNATSWorker(natsReplayer,
 				func(ctx context.Context, p htypes.ReplayPayload) error {
@@ -182,14 +189,22 @@ func TestS1c_PauseB_GatedNATSReplayWaitsForRecovery(t *testing.T) {
 				replay.WithRetryDelay(50*time.Millisecond),
 				replay.WithMaxAttempts(20),
 				replay.WithWorkerMetrics(mc),
+				replay.WithOnSuccess(func(p htypes.ReplayPayload) {
+					if p.TargetCluster == htypes.ClusterB && successes.Add(1) == enqueued {
+						close(drained)
+					}
+				}),
 			)
 			require.NoError(t, worker.Start())
 			t.Cleanup(worker.Stop)
 
 			// Several refusals span several poll intervals, so a worker that
 			// ignored the gate would have started an attempt by now.
-			require.Eventually(t, func() bool { return log.count(gateRefused) >= 3 },
-				5*time.Second, 50*time.Millisecond, "[%s] worker must keep asking the gate for B", d.name)
+			select {
+			case <-refusedThrice:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("[%s] worker must keep asking the gate for B", d.name)
+			}
 			require.Zero(t, log.count(attemptB), "[%s] B attempts while B is held", d.name)
 			// The worker creates a cluster's consumers on its first fetch, so a
 			// B consumer means it fetched through the closed gate; A's consumers
@@ -206,12 +221,14 @@ func TestS1c_PauseB_GatedNATSReplayWaitsForRecovery(t *testing.T) {
 
 			// 3. Recover B and drain.
 			require.NoError(t, b.Unpause(ctx))
-			require.Eventually(t, func() bool { return !adw.IsDegraded(htypes.ClusterB) },
-				15*time.Second, 100*time.Millisecond, "[%s] B must leave degraded through the probe", d.name)
-			require.Eventually(t, func() bool { return mc.GetReplaySuccess(htypes.ClusterB) >= enqueued },
-				convergenceTimeout, 100*time.Millisecond,
-				"[%s] B backlog must drain to %d successes", d.name, enqueued)
+			// The gate permits B only once the probe has cleared B's degraded state.
+			select {
+			case <-drained:
+			case <-time.After(convergenceTimeout):
+				t.Fatalf("[%s] B backlog must drain to %d successes; B degraded: %v", d.name, enqueued, adw.IsDegraded(htypes.ClusterB))
+			}
 			worker.Stop()
+			require.False(t, adw.IsDegraded(htypes.ClusterB), "[%s] B left degraded through the probe", d.name)
 
 			// 4. Order, accounting and convergence.
 			events := log.snapshot()
