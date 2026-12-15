@@ -7,6 +7,7 @@ import (
 
 	"github.com/arloliu/helix/adapter/cql"
 	"github.com/arloliu/helix/internal/test/simulation/workload"
+	htypes "github.com/arloliu/helix/types"
 	"github.com/gocql/gocql"
 )
 
@@ -14,10 +15,20 @@ import (
 // Minimal stubs for cql.Session / cql.Query / cql.Iter
 // ---------------------------------------------------------------------------
 
-// scanSession returns scanErr on every Scan call.
-type scanSession struct{ scanErr error }
+// scanSession returns scanErr on every Scan call,
+// and a not-found error for a query whose first argument is a key in missing.
+type scanSession struct {
+	scanErr error
+	missing map[gocql.UUID]bool
+}
 
-func (s *scanSession) Query(_ string, _ ...any) cql.Query {
+func (s *scanSession) Query(_ string, args ...any) cql.Query {
+	if len(args) > 0 {
+		if key, ok := args[0].(gocql.UUID); ok && s.missing[key] {
+			return &scanQuery{scanErr: errors.New("not found")}
+		}
+	}
+
 	return &scanQuery{scanErr: s.scanErr}
 }
 func (s *scanSession) Batch(_ cql.BatchType) cql.Batch { return &nopBatch{} }
@@ -231,5 +242,32 @@ func TestWriteTracker_VerifyConsistency_Empty(t *testing.T) {
 	good := &scanSession{}
 	if err := tr.VerifyConsistency(good, good); err != nil {
 		t.Errorf("VerifyConsistency() on empty tracker = %v, want nil", err)
+	}
+}
+
+// A key excused on one cluster may be missing there, but not on the other cluster,
+// and an unexcused missing key still fails both checks.
+func TestWriteTracker_ExcuseMissing(t *testing.T) {
+	excused, other := gocql.TimeUUID(), gocql.TimeUUID()
+	tr := workload.NewWriteTracker()
+	tr.TrackWrite(excused, 0)
+	tr.TrackWrite(other, 0)
+	tr.ExcuseMissing(htypes.ClusterB, excused)
+
+	all := &scanSession{}
+	if err := tr.VerifyConsistency(all, &scanSession{missing: map[gocql.UUID]bool{excused: true}}); err != nil {
+		t.Errorf("excused key missing on B: VerifyConsistency() = %v, want nil", err)
+	}
+	if err := tr.VerifyConsistency(&scanSession{missing: map[gocql.UUID]bool{excused: true}}, all); err == nil {
+		t.Error("key excused on B but missing on A: VerifyConsistency() = nil, want error")
+	}
+	if err := tr.VerifyConsistency(all, &scanSession{missing: map[gocql.UUID]bool{other: true}}); err == nil {
+		t.Error("unexcused key missing on B: VerifyConsistency() = nil, want error")
+	}
+
+	// Both keys are older than a zero minAge, so the prune checks them both.
+	n, err := tr.VerifyAndPrune(all, &scanSession{missing: map[gocql.UUID]bool{excused: true}}, 0)
+	if err != nil || n != 2 {
+		t.Errorf("excused key missing on B: VerifyAndPrune() = %d, %v, want 2, nil", n, err)
 	}
 }
