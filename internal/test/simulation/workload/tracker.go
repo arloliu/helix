@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/arloliu/helix/adapter/cql"
+	htypes "github.com/arloliu/helix/types"
 	"github.com/gocql/gocql"
 )
 
@@ -43,6 +44,14 @@ type WriteTracker struct {
 	mu          sync.RWMutex
 	writes      map[gocql.UUID]int64 // key -> timestamp (unix nanos)
 	totalWrites atomic.Int64         // monotonically increasing write counter
+
+	// excused holds the keys whose replay to a cluster was reported dropped.
+	excused map[excusedKey]struct{}
+}
+
+type excusedKey struct {
+	cluster htypes.ClusterID
+	key     gocql.UUID
 }
 
 // NewWriteTracker creates a new write tracker.
@@ -58,6 +67,26 @@ func (t *WriteTracker) TrackWrite(key gocql.UUID, timestampUnixNano int64) {
 	defer t.mu.Unlock()
 	t.writes[key] = timestampUnixNano
 	t.totalWrites.Add(1)
+}
+
+// ExcuseMissing accepts that key may be missing from cluster,
+// because the replay worker reported dropping its write there.
+// The consistency checks still require the key on the other cluster.
+func (t *WriteTracker) ExcuseMissing(cluster htypes.ClusterID, key gocql.UUID) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.excused == nil {
+		t.excused = make(map[excusedKey]struct{})
+	}
+	t.excused[excusedKey{cluster, key}] = struct{}{}
+}
+
+// excusedLocked reports whether key may be missing from cluster; the caller holds t.mu.
+func (t *WriteTracker) excusedLocked(cluster htypes.ClusterID, key gocql.UUID) bool {
+	_, ok := t.excused[excusedKey{cluster, key}]
+
+	return ok
 }
 
 // Verify checks if the tracked writes exist in the database.
@@ -85,10 +114,14 @@ func (t *WriteTracker) VerifyAndPrune(sessionA, sessionB cql.Session, minAge tim
 	t.mu.Lock()
 	nowNs := time.Now().UnixNano()
 	cutoffNano := nowNs - minAge.Nanoseconds()
-	var toVerify []gocql.UUID
+	type staleKey struct {
+		key                gocql.UUID
+		excusedA, excusedB bool
+	}
+	var toVerify []staleKey
 	for key, ts := range t.writes {
 		if ts < cutoffNano {
-			toVerify = append(toVerify, key)
+			toVerify = append(toVerify, staleKey{key, t.excusedLocked(htypes.ClusterA, key), t.excusedLocked(htypes.ClusterB, key)})
 			delete(t.writes, key)
 		}
 	}
@@ -100,11 +133,11 @@ func (t *WriteTracker) VerifyAndPrune(sessionA, sessionB cql.Session, minAge tim
 
 	// Step 2: verify against both clusters without holding the lock.
 	var missingA, missingB int
-	for _, key := range toVerify {
-		if !rowExists(sessionA, key) {
+	for _, k := range toVerify {
+		if !k.excusedA && !rowExists(sessionA, k.key) {
 			missingA++
 		}
-		if !rowExists(sessionB, key) {
+		if !k.excusedB && !rowExists(sessionB, k.key) {
 			missingB++
 		}
 	}
@@ -169,13 +202,10 @@ func (t *WriteTracker) VerifyConsistency(sessionA, sessionB cql.Session) error {
 			fmt.Printf("Checked %d/%d keys...\r", checked, total)
 		}
 
-		// Check Cluster A
-		if !rowExists(sessionA, key) {
+		if !t.excusedLocked(htypes.ClusterA, key) && !rowExists(sessionA, key) {
 			missingA++
 		}
-
-		// Check Cluster B
-		if !rowExists(sessionB, key) {
+		if !t.excusedLocked(htypes.ClusterB, key) && !rowExists(sessionB, key) {
 			missingB++
 		}
 	}

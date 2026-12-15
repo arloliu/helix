@@ -178,6 +178,7 @@ A strategy group runs a set of scenarios against a client configured with a spec
 | `sticky-cooldown` | `ActiveFailover` | `sticky-cooldown` | comprehensive+ |
 | `fallback-read` | `ActiveFailover` | `fallback-read-divergence` | comprehensive+, fallback |
 | `gated-replay` | `ActiveFailover`; the only replay worker gated by `ReplayAllowed` | `gated-replay-flapping` | comprehensive+ |
+| `bounded-replay` | `ActiveFailover`; replay worker under `RetryBounded` even when `retry_policy` is `retained` | `bounded-replay` | comprehensive+ |
 
 Register a group in `cmd/main.go`:
 

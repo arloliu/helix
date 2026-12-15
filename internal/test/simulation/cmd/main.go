@@ -193,6 +193,7 @@ func registerScenarios(sim *simulation.Simulation, profile string) {
 		sim.RegisterStrategyGroup(stickyCooldownGroup())
 		sim.RegisterStrategyGroup(fallbackReadGroup())
 		sim.RegisterStrategyGroup(gatedReplayGroup())
+		sim.RegisterStrategyGroup(boundedReplayGroup())
 	}
 
 	if profile == "soak" {
@@ -441,6 +442,28 @@ func gatedReplayGroup() simulation.StrategyGroup {
 		),
 		Scenarios: []simtypes.Scenario{
 			&scenarios.GatedReplayFlapping{Watch: watch},
+		},
+	}
+}
+
+// boundedReplayGroup runs its replay worker under RetryBounded,
+// which drops a payload once its attempts run out, and records what the worker reports.
+// Its writes go to both clusters concurrently, so a failing B queues a payload for every write.
+func boundedReplayGroup() simulation.StrategyGroup {
+	ledger := &scenarios.ReplayLedger{}
+
+	return simulation.StrategyGroup{
+		Name: "bounded-replay",
+		SetupFunc: makeStrategyGroupClientWithWorker(
+			policy.NewConcurrentDualWrite(),
+			policy.NewStickyRead(),
+			policy.NewActiveFailover(),
+			func(_ *helix.CQLClient, execute replay.ExecuteFunc) (replay.ExecuteFunc, []replay.WorkerOption) {
+				return execute, append(ledger.WorkerOptions(), replay.WithRetryPolicy(replay.RetryBounded))
+			},
+		),
+		Scenarios: []simtypes.Scenario{
+			&scenarios.BoundedReplay{Ledger: ledger},
 		},
 	}
 }
