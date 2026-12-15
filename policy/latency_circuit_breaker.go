@@ -75,6 +75,12 @@ type LatencyCircuitBreakerOption func(*LatencyCircuitBreaker)
 // If a successful operation takes longer than this duration, it is
 // treated as a failure for circuit breaker purposes.
 //
+// Only a read that succeeds is measured.
+// Under helix.WithClusterReadTimeout(t), a leg slower than t is cut off and counted as an ordinary failure,
+// so t must be strictly greater than this duration for it to have any effect;
+// with t at or below it, the breaker behaves exactly like [CircuitBreaker].
+// An iterator from Query.Iter or Query.IterContext is never measured: its clean close counts as a success however long its pages took.
+//
 // Default: 2s
 //
 // Parameters:
@@ -275,8 +281,9 @@ func normalizeLatencyCircuitBreakerForLegacy(l *LatencyCircuitBreaker) {
 // RecordFailure() is called internally. Otherwise, RecordSuccess() is called
 // to reset the failure counter.
 //
-// This method should be called after successful operations to provide
-// latency data for health tracking.
+// A client configured with this policy calls it after every successful
+// read other than an iterator; see [WithLatencyAbsoluteMax] for when a
+// slow read never gets here.
 //
 // Parameters:
 //   - cluster: The cluster that was accessed

@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They now count the cluster's high and low priority subjects and no other.
   A replayer that manages its own stream was affected only if something else published to its subjects.
 
+### Documentation
+
+- **`WithLatencyAbsoluteMax` and `WithClusterReadTimeout` say how the two interact.**
+  Only a read that succeeds is measured against `absoluteMax`;
+  a leg the cluster read timeout cuts off counts as an ordinary failure.
+  So with the timeout at or below `absoluteMax`, a `LatencyCircuitBreaker` behaves exactly like a `CircuitBreaker`,
+  and an iterator from `Query.Iter` or `Query.IterContext` is never measured at all.
+  The `LatencyCircuitBreaker` type and `docs/strategy-policy.md` already said so; the two options did not,
+  and the `policy` package example suggested calling `RecordLatency` by hand, which the client already does.
+
 ## [1.13.0] — 2026-12-14
 
 ### Security

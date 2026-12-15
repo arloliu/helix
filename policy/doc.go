@@ -87,7 +87,10 @@
 //	)
 //	client, _ := helix.NewCQLClient(sessionA, sessionB,
 //	    helix.WithFailoverPolicy(lcb),
+//	    helix.WithClusterReadTimeout(5 * time.Second), // must exceed absoluteMax
 //	)
-//	// After each read, record latency:
-//	// lcb.RecordLatency(cluster, latency)
+//
+// The client records each successful read's latency itself.
+// A read cut off by the cluster read timeout counts as an ordinary failure,
+// so the timeout must exceed absoluteMax for slow reads to count; see [WithLatencyAbsoluteMax].
 package policy
