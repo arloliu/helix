@@ -38,7 +38,7 @@ A pprof server starts automatically on `127.0.0.1:6060` during all runs.
 | Profile         | Scenarios                                                   | Strategy groups                                                                                    | Default duration |
 |-----------------|-------------------------------------------------------------|----------------------------------------------------------------------------------------------------|------------------|
 | `quick`         | `degraded-cluster`, `adaptive-recovery`, `complete-failure` | —                                                                                                  | 5 min            |
-| `comprehensive` | All quick + 5 more                                          | `circuit-breaker`, `latency-cb`, `primary-only`, `round-robin`, `sticky-cooldown`, `fallback-read` | config-driven    |
+| `comprehensive` | All quick + 5 more                                          | `circuit-breaker`, `latency-cb`, `primary-only`, `round-robin`, `sticky-cooldown`, `fallback-read`, `gated-replay` | config-driven    |
 | `soak`          | All comprehensive + `dual-cluster-degradation` + randomized soak loop | Same as comprehensive                                                                    | 2 h              |
 | `fallback`      | 3 baseline scenarios                                        | `fallback-read`                                                                                    | 5 min            |
 
@@ -59,6 +59,7 @@ A pprof server starts automatically on `127.0.0.1:6060` during all runs.
 | `fire-forget-limit`        | comprehensive+           | Fire-and-forget semaphore is exhausted and writes are dropped with correct metrics               |
 | `partial-degradation`      | comprehensive+           | 30% partial drop rate on one cluster; replay compensates for intermittent failures               |
 | `fallback-read-divergence` | comprehensive+, fallback | FallbackRead recovers rows present only on Cluster A and records divergence metrics on Cluster B |
+| `gated-replay-flapping`    | comprehensive+           | A replay worker gated by `ReplayAllowed` starts no attempt against a flapping cluster while the client holds it, then drains its backlog with no drop |
 | `dual-cluster-degradation` | soak                     | Simultaneous degradation of both clusters produces `DualClusterError`                            |
 
 ### Strategy groups
@@ -73,6 +74,7 @@ A strategy group runs its scenarios against a fresh `CQLClient` with a specific 
 | `round-robin`     | `AdaptiveDualWrite` | `RoundRobinRead`                          | `ActiveFailover`                               | `RoundRobinReadBalance`                                  |
 | `sticky-cooldown` | `AdaptiveDualWrite` | `StickyRead` (pinned to A, 10 s cooldown) | `ActiveFailover`                               | `StickyCooldown`, `StickyReadFailoverBack`               |
 | `fallback-read`   | `AdaptiveDualWrite` | `StickyRead` (pinned to B)                | `ActiveFailover`                               | `FallbackReadDivergence`                                 |
+| `gated-replay`    | `AdaptiveDualWrite` | `StickyRead`                              | `ActiveFailover`; the only replay worker gated by `ReplayAllowed` | `GatedReplayFlapping`                   |
 
 ## Configuration reference
 
