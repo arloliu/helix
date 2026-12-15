@@ -10,6 +10,7 @@ package integration_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/arloliu/helix"
+	"github.com/arloliu/helix/adapter/cql"
 	cqlv1 "github.com/arloliu/helix/adapter/cql/v1"
 	"github.com/arloliu/helix/internal/test/testutil"
 	"github.com/arloliu/helix/replay"
@@ -41,6 +43,67 @@ const (
 type executionCounter struct {
 	mu     sync.Mutex
 	counts map[int64]int
+}
+
+// lifecycleLog records, in order, the shutdown events whose order a test checks.
+type lifecycleLog struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+func (l *lifecycleLog) add(e string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = append(l.entries, e)
+}
+
+func (l *lifecycleLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return slices.Clone(l.entries)
+}
+
+// closeTrackingSession logs the client closing it, and any use after that,
+// and leaves the shared session it wraps open for the tests that follow.
+type closeTrackingSession struct {
+	cql.Session
+	name   string
+	log    *lifecycleLog
+	closed atomic.Bool
+}
+
+func (s *closeTrackingSession) Query(stmt string, values ...any) cql.Query {
+	s.logUseAfterClose()
+	return s.Session.Query(stmt, values...)
+}
+
+func (s *closeTrackingSession) Batch(kind cql.BatchType) cql.Batch {
+	s.logUseAfterClose()
+	return s.Session.Batch(kind)
+}
+
+func (s *closeTrackingSession) Close() {
+	s.closed.Store(true)
+	s.log.add("close " + s.name)
+}
+
+func (s *closeTrackingSession) logUseAfterClose() {
+	if s.closed.Load() {
+		s.log.add("use " + s.name + " after close")
+	}
+}
+
+// stopSignalingWorker closes stopping when the client's Close calls its Stop.
+// It hides the worker's optional interfaces (metrics, cluster names, events), which its test does not use.
+type stopSignalingWorker struct {
+	helix.ReplayWorker
+	stopping chan struct{}
+}
+
+func (w *stopSignalingWorker) Stop() {
+	close(w.stopping)
+	w.ReplayWorker.Stop()
 }
 
 // failureSignalLogger reports, once,
@@ -133,36 +196,7 @@ func TestNATSWorkerRedeliversAttemptCutShortByStop(t *testing.T) {
 	require.Equal(t, 1, counter.total(), "worker 1 executed exactly one payload before Stop")
 
 	// Worker 2 on the same stream re-executes everything worker 1 handed back.
-	successes := make(chan types.ReplayPayload, 2*n) // room for an unexpected duplicate, so it is counted rather than blocking Stop
-	var w2Errors atomic.Int32
-	w2 := replay.NewNATSWorker(replayer,
-		func(ctx context.Context, p types.ReplayPayload) error {
-			if err := inner(ctx, p); err != nil {
-				return err
-			}
-			counter.record(p)
-
-			return nil
-		},
-		replay.WithBatchSize(n),
-		replay.WithPollInterval(10*time.Millisecond),
-		replay.WithOnSuccess(func(p types.ReplayPayload) { successes <- p }),
-		replay.WithOnError(func(types.ReplayPayload, error, int) { w2Errors.Add(1) }),
-	)
-	require.NoError(t, w2.Start())
-	t.Cleanup(w2.Stop)
-	for i := range n {
-		select {
-		case <-successes:
-		case <-time.After(replayFaultsWait):
-			w2.Stop()
-			t.Fatalf("worker 2 settled %d of %d payloads", i, n)
-		}
-	}
-	w2.Stop() // joins the worker goroutines, so the counts below can no longer move
-
-	require.Zero(t, w2Errors.Load())
-	require.Empty(t, successes, "worker 2 settled no payload twice")
+	redeliverWithFreshWorker(t, replayer, inner, counter, payloads)
 	require.Equal(t, n+1, counter.total())
 	for _, p := range payloads {
 		want := 1
@@ -175,10 +209,134 @@ func TestNATSWorkerRedeliversAttemptCutShortByStop(t *testing.T) {
 	valueAfter, writeTimeAfter := readReplayFaultRow(t, sessionB, table, firstID)
 	require.Equal(t, valueBefore, valueAfter, "the duplicate execution left the value unchanged")
 	require.Equal(t, writeTimeBefore, writeTimeAfter, "the duplicate execution left WRITETIME unchanged")
+}
 
-	pending, err := replayer.PendingByCluster(t.Context(), types.ClusterB)
+// TestNATSWorkerOwnedByClientClosesAfterACallersStop runs a NATS worker the client owns
+// through WithReplayWorker, against wrappers around the shared sessions.
+// While the worker's attempt is unwinding from a caller's own Stop,
+// Close must not close the sessions:
+// the attempt returns first, and nothing uses a session once it is closed.
+// Once both return, a fresh worker redelivers every payload,
+// and the interrupted one lands again without changing its value or WRITETIME.
+func TestNATSWorkerOwnedByClientClosesAfterACallersStop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	const n = 3
+
+	sharedA, sharedB := getSharedSessions(t)
+	table := createTestTableOnBoth(t, "nats_close_stop", replayFaultsTableSchema)
+
+	js := testutil.StartEmbeddedNATS(t)
+	replayer, err := replay.NewNATSReplayer(js,
+		replay.WithStreamName("test-close-stop"),
+		replay.WithSubjectPrefix("test.close.stop"),
+		replay.WithAckWait(5*time.Second), // Stop NAKs; redelivery must not depend on AckWait
+	)
 	require.NoError(t, err)
-	require.Zero(t, pending)
+	t.Cleanup(func() { _ = replayer.Close() })
+
+	log := &lifecycleLog{}
+	sessionA := &closeTrackingSession{Session: cqlv1.WrapSession(sharedA), name: "A", log: log}
+	sessionB := &closeTrackingSession{Session: cqlv1.WrapSession(sharedB), name: "B", log: log}
+
+	counter := &executionCounter{counts: make(map[int64]int)}
+
+	// The worker exists before the client, so its executor waits for the client's.
+	var inner replay.ExecuteFunc
+	ready := make(chan struct{})
+	written := make(chan types.ReplayPayload, 1)
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	w1 := replay.NewNATSWorker(replayer,
+		func(ctx context.Context, p types.ReplayPayload) error {
+			<-ready
+			if err := inner(ctx, p); err != nil {
+				return err
+			}
+			counter.record(p)
+			select {
+			case written <- p:
+			default:
+			}
+			<-ctx.Done() // the caller's Stop cancels the attempt
+			close(cancelled)
+			<-release // the attempt is still unwinding
+			log.add("attempt returns")
+
+			return ctx.Err()
+		},
+		replay.WithBatchSize(n),
+		replay.WithPollInterval(10*time.Millisecond),
+		replay.WithExecuteTimeout(time.Minute), // Stop, not the attempt deadline, ends the hold
+	)
+
+	// Registered before the client starts the worker, releasing first:
+	// a failed assertion still lets the attempt return and Close finish.
+	releaseAttempt := sync.OnceFunc(func() { close(release) })
+	var client *helix.CQLClient
+	t.Cleanup(func() {
+		releaseAttempt()
+		if client != nil {
+			client.Close()
+		}
+	})
+	owned := &stopSignalingWorker{ReplayWorker: w1, stopping: make(chan struct{})}
+	client, err = helix.NewCQLClient(sessionA, sessionB,
+		helix.WithReplayer(replayer),
+		helix.WithReplayWorker(owned),
+	)
+	require.NoError(t, err)
+	inner = client.DefaultExecuteFunc()
+	close(ready)
+
+	payloads := replayFaultPayloads(table, n)
+	for _, p := range payloads {
+		require.NoError(t, replayer.Enqueue(t.Context(), p))
+	}
+
+	var first types.ReplayPayload
+	select {
+	case first = <-written:
+	case <-time.After(replayFaultsWait):
+		t.Fatal("the client's worker never executed a payload")
+	}
+	firstID := replayFaultID(first)
+	valueBefore, writeTimeBefore := readReplayFaultRow(t, sharedB, table, firstID)
+	require.Equal(t, replayFaultValue(firstID), valueBefore)
+	require.Equal(t, first.Timestamp, writeTimeBefore, "the replay write carries the payload's timestamp")
+
+	stopDone := make(chan struct{})
+	go func() { w1.Stop(); close(stopDone) }()
+	waitClosed(t, cancelled, "the caller's Stop to cancel the attempt")
+
+	closeDone := make(chan struct{})
+	go func() { client.Close(); close(closeDone) }()
+	waitClosed(t, owned.stopping, "Close to stop the worker")
+	// Close is now in the worker's Stop. Nothing fires while it is waiting there,
+	// so it gets a bounded chance to go on to the sessions before the attempt is released.
+	select {
+	case <-closeDone:
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseAttempt()
+	waitClosed(t, stopDone, "the caller's Stop to return once the attempt has")
+	waitClosed(t, closeDone, "Close to return once the attempt has")
+
+	require.Equal(t, []string{"attempt returns", "close A", "close B"}, log.snapshot(),
+		"Close closes the sessions only after the replay attempt has returned, and nothing uses them afterwards")
+	require.Equal(t, 1, counter.total(), "the stopped worker executed exactly one payload")
+
+	// A fresh client and worker on the same stream re-execute everything the first handed back.
+	client2, err := helix.NewCQLClient(cqlv1.WrapSession(sharedA), cqlv1.WrapSession(sharedB))
+	require.NoError(t, err)
+	redeliverWithFreshWorker(t, replayer, client2.DefaultExecuteFunc(), counter, payloads)
+	require.Equal(t, n+1, counter.total())
+	require.Equal(t, 2, counter.count(first), "the interrupted payload runs once more")
+	valueAfter, writeTimeAfter := readReplayFaultRow(t, sharedB, table, firstID)
+	require.Equal(t, valueBefore, valueAfter, "the second execution left the value unchanged")
+	require.Equal(t, writeTimeBefore, writeTimeAfter, "the second execution left WRITETIME unchanged")
 }
 
 // TestNATSWorkerConvergesAcrossServerBounceMidDrain shuts the NATS server down
@@ -312,6 +470,64 @@ func TestNATSWorkerConvergesAcrossServerBounceMidDrain(t *testing.T) {
 		require.Equal(t, p.Timestamp, writeTime, "payload %d kept its timestamp", id)
 	}
 	t.Logf("executions: %d for %d payloads", counter.total(), n)
+}
+
+// redeliverWithFreshWorker runs a new worker on the replayer's stream until it has settled len(payloads) payloads,
+// recording each execution in counter.
+// It requires that no attempt failed, that each of payloads settled exactly once,
+// and that nothing is left pending for cluster B, which every payload targets.
+// It stops the worker before returning, so counter no longer moves.
+func redeliverWithFreshWorker(t *testing.T, replayer *replay.NATSReplayer, execute replay.ExecuteFunc, counter *executionCounter, payloads []types.ReplayPayload) {
+	t.Helper()
+	n := len(payloads)
+	successes := make(chan types.ReplayPayload, 2*n) // room for an unexpected duplicate, so it is counted rather than blocking Stop
+	var errs atomic.Int32
+	w := replay.NewNATSWorker(replayer,
+		func(ctx context.Context, p types.ReplayPayload) error {
+			if err := execute(ctx, p); err != nil {
+				return err
+			}
+			counter.record(p)
+
+			return nil
+		},
+		replay.WithBatchSize(n),
+		replay.WithPollInterval(10*time.Millisecond),
+		replay.WithOnSuccess(func(p types.ReplayPayload) { successes <- p }),
+		replay.WithOnError(func(types.ReplayPayload, error, int) { errs.Add(1) }),
+	)
+	require.NoError(t, w.Start())
+	t.Cleanup(w.Stop)
+	settled := make(map[int64]int, n) // by timestamp, unique per payload
+	for i := range n {
+		select {
+		case p := <-successes:
+			settled[p.Timestamp]++
+		case <-time.After(replayFaultsWait):
+			w.Stop()
+			t.Fatalf("the fresh worker settled %d of %d payloads", i, n)
+		}
+	}
+	w.Stop()
+
+	require.Zero(t, errs.Load(), "failed attempts of the fresh worker")
+	require.Empty(t, successes, "the fresh worker settled no payload twice")
+	for _, p := range payloads {
+		require.Equal(t, 1, settled[p.Timestamp], "settlements of payload %d by the fresh worker", replayFaultID(p))
+	}
+	pending, err := replayer.PendingByCluster(t.Context(), types.ClusterB)
+	require.NoError(t, err)
+	require.Zero(t, pending, "B backlog after the fresh worker")
+}
+
+// waitClosed fails the test unless ch is closed within replayFaultsWait.
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(replayFaultsWait):
+		t.Fatalf("timed out waiting for %s", what)
+	}
 }
 
 // replayFaultPayloads builds n payloads targeting cluster B,
