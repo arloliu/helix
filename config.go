@@ -1537,6 +1537,10 @@ func WithClusterWriteTimeout(d time.Duration) Option {
 // cancellable, so such a leg can overrun d and end on the driver's own
 // request timeout instead.
 //
+// With a [policy.LatencyCircuitBreaker], keep d strictly above its
+// absoluteMax: a leg cut off at d is an ordinary failure, never a slow read,
+// so at or below absoluteMax the breaker's latency threshold has no effect.
+//
 // Size d by how long a healthy cluster may take to answer rather than by
 // the caller's budget. A caller whose deadline is shorter than 2*d can
 // still complete both legs when they answer quickly; what it cannot do is
