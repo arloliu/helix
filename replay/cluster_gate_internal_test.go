@@ -135,13 +135,17 @@ func TestNATSBackend_HeldBatchAsksTheGateEveryPollInterval(t *testing.T) {
 	WithClusterGate(func(types.ClusterID) bool { return open.Load() })(&cfg)
 	waits := make(chan time.Duration, 1)
 	ticks := make(chan time.Time)
+	stop := make(chan struct{})
 	b := &natsBackend{
 		replayer: &NATSReplayer{config: NATSReplayerConfig{AckWait: 3 * time.Second}},
 		config:   &cfg,
 		execute:  func(context.Context, types.ReplayPayload) error { return nil },
-		stopCh:   make(chan struct{}),
+		stopCh:   stop,
 		backoffWait: func(d time.Duration) <-chan time.Time {
-			waits <- d
+			select {
+			case waits <- d:
+			case <-stop:
+			}
 
 			return ticks
 		},
@@ -149,6 +153,8 @@ func TestNATSBackend_HeldBatchAsksTheGateEveryPollInterval(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() { b.processMessages(t.Context(), msgs, false); close(done) }()
+	// A failed assertion leaves the batch held; stopping the worker releases it.
+	t.Cleanup(func() { close(stop); <-done })
 
 	select {
 	case d := <-waits:
@@ -157,7 +163,11 @@ func TestNATSBackend_HeldBatchAsksTheGateEveryPollInterval(t *testing.T) {
 		t.Fatal("the held batch never waited on the gate")
 	}
 	open.Store(true)
-	ticks <- time.Time{}
+	select {
+	case ticks <- time.Time{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held batch stopped waiting on its poll")
+	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
