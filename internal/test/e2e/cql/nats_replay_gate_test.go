@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 
 	"github.com/arloliu/helix"
@@ -70,7 +71,8 @@ func (l *gateLog) count(e gateEvent) int {
 //     latches B and lets replay through), write the test keys, and hold the
 //     outage until every B leg has failed and enqueued its payload.
 //  2. Only then start the worker, so no attempt can predate the hold.
-//     Require that the worker asked the gate for B and was refused.
+//     Require that the worker asked the gate for B and was refused,
+//     and that it neither fetched from nor executed against B.
 //  3. Unpause B, wait for the recovery probe to clear B's degraded state,
 //     and wait for the backlog to drain.
 //  4. Require that no B attempt started before the first permitting gate
@@ -96,8 +98,9 @@ func TestS1c_PauseB_GatedNATSReplayWaitsForRecovery(t *testing.T) {
 			ensureReachable(t, b, d)
 
 			js := testutil.StartEmbeddedNATS(t)
+			stream := "test-s1c-" + d.name
 			natsReplayer, err := replay.NewNATSReplayer(js,
-				replay.WithStreamName("test-s1c-"+d.name),
+				replay.WithStreamName(stream),
 				replay.WithSubjectPrefix("test.s1c."+d.name),
 			)
 			require.NoError(t, err)
@@ -188,6 +191,18 @@ func TestS1c_PauseB_GatedNATSReplayWaitsForRecovery(t *testing.T) {
 			require.Eventually(t, func() bool { return log.count(gateRefused) >= 3 },
 				5*time.Second, 50*time.Millisecond, "[%s] worker must keep asking the gate for B", d.name)
 			require.Zero(t, log.count(attemptB), "[%s] B attempts while B is held", d.name)
+			// The worker creates a cluster's consumers on its first fetch, so a
+			// B consumer means it fetched through the closed gate; A's consumers
+			// show the names checked are the ones the worker uses.
+			for _, prio := range []string{"high", "low"} {
+				require.Eventually(t, func() bool {
+					_, err := js.Consumer(ctx, stream, "helix-worker-"+prio+"-"+string(htypes.ClusterA))
+					return err == nil
+				}, 5*time.Second, 50*time.Millisecond, "[%s] worker must fetch A (%s)", d.name, prio)
+				_, err := js.Consumer(ctx, stream, "helix-worker-"+prio+"-"+string(htypes.ClusterB))
+				require.ErrorIs(t, err, jetstream.ErrConsumerNotFound,
+					"[%s] worker fetched B (%s) while B is held", d.name, prio)
+			}
 
 			// 3. Recover B and drain.
 			require.NoError(t, b.Unpause(ctx))
