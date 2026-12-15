@@ -59,7 +59,7 @@ A pprof server starts automatically on `127.0.0.1:6060` during all runs.
 | `fire-forget-limit`        | comprehensive+           | Fire-and-forget semaphore is exhausted and writes are dropped with correct metrics               |
 | `partial-degradation`      | comprehensive+           | 30% partial drop rate on one cluster; replay compensates for intermittent failures               |
 | `fallback-read-divergence` | comprehensive+, fallback | FallbackRead recovers rows present only on Cluster A and records divergence metrics on Cluster B |
-| `gated-replay-flapping`    | comprehensive+           | A replay worker gated by `ReplayAllowed` starts no attempt against a flapping cluster while the client holds it, then drains its backlog with no drop |
+| `gated-replay-flapping`    | comprehensive+           | A replay worker gated by `ReplayAllowed` starts no attempt against a flapping cluster while the client holds it, beyond one already admitted before the hold, and retries a failed payload only after B is permitted again; then drains its backlog with no drop |
 | `dual-cluster-degradation` | soak                     | Simultaneous degradation of both clusters produces `DualClusterError`                            |
 
 ### Strategy groups

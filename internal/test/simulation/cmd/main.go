@@ -422,23 +422,25 @@ func stickyCooldownGroup() simulation.StrategyGroup {
 // so replay to a cluster waits while the client holds it as degraded.
 // Every other client in the simulation replays ungated.
 func gatedReplayGroup() simulation.StrategyGroup {
-	counts := &scenarios.GateCounts{}
+	watch := &scenarios.GateWatch{}
 
 	return simulation.StrategyGroup{
 		Name: "gated-replay",
 		SetupFunc: makeStrategyGroupClientWithWorker(
 			policy.NewAdaptiveDualWrite(
 				policy.WithAdaptiveDeltaThreshold(100*time.Millisecond),
-				policy.WithAdaptiveStrikeThreshold(3),
+				// Enough strikes that the worker attempts and fails some of B's payloads before the hold,
+				// so their retries are held too.
+				policy.WithAdaptiveStrikeThreshold(20),
 			),
 			policy.NewStickyRead(),
 			policy.NewActiveFailover(),
 			func(client *helix.CQLClient, execute replay.ExecuteFunc) (replay.ExecuteFunc, []replay.WorkerOption) {
-				return counts.Execute(execute), []replay.WorkerOption{replay.WithClusterGate(counts.Gate(client.ReplayAllowed))}
+				return watch.Execute(execute), []replay.WorkerOption{replay.WithClusterGate(watch.Gate(client.ReplayAllowed))}
 			},
 		),
 		Scenarios: []simtypes.Scenario{
-			&scenarios.GatedReplayFlapping{Counts: counts},
+			&scenarios.GatedReplayFlapping{Watch: watch},
 		},
 	}
 }
