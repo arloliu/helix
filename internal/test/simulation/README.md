@@ -54,7 +54,7 @@ A pprof server starts automatically on `127.0.0.1:6060` for profiling during soa
 | Profile | Scenarios | Duration (default) |
 |---|---|---|
 | `quick` | `degraded-cluster`, `adaptive-recovery`, `complete-failure` + `read-leg-deadline` strategy group | 5 min |
-| `comprehensive` | All quick + 5 more scenarios + 6 more strategy groups | config-driven |
+| `comprehensive` | All quick + 5 more scenarios + 7 more strategy groups | config-driven |
 | `soak` | All comprehensive + `dual-cluster-degradation` | 2 h |
 | `fallback` | 3 baseline scenarios + `fallback-read` strategy group | 5 min |
 
@@ -177,6 +177,7 @@ A strategy group runs a set of scenarios against a client configured with a spec
 | `round-robin` | `ActiveFailover` | `round-robin-read-balance` | comprehensive+ |
 | `sticky-cooldown` | `ActiveFailover` | `sticky-cooldown` | comprehensive+ |
 | `fallback-read` | `ActiveFailover` | `fallback-read-divergence` | comprehensive+, fallback |
+| `gated-replay` | `ActiveFailover`; the only replay worker gated by `ReplayAllowed` | `gated-replay-flapping` | comprehensive+ |
 
 Register a group in `cmd/main.go`:
 

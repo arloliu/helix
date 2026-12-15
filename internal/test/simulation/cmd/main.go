@@ -192,6 +192,7 @@ func registerScenarios(sim *simulation.Simulation, profile string) {
 		sim.RegisterStrategyGroup(roundRobinReadGroup())
 		sim.RegisterStrategyGroup(stickyCooldownGroup())
 		sim.RegisterStrategyGroup(fallbackReadGroup())
+		sim.RegisterStrategyGroup(gatedReplayGroup())
 	}
 
 	if profile == "soak" {
@@ -225,6 +226,22 @@ func makeStrategyGroupClient(
 	failoverPolicy helix.FailoverPolicy,
 	extra ...helix.Option,
 ) simulation.StrategyGroupSetupFunc {
+	return makeStrategyGroupClientWithWorker(writeStrategy, readStrategy, failoverPolicy, nil, extra...)
+}
+
+// groupWorkerHook lets a group wrap its replay worker's executor and add worker options,
+// both of which may need the client.
+type groupWorkerHook func(client *helix.CQLClient, execute replay.ExecuteFunc) (replay.ExecuteFunc, []replay.WorkerOption)
+
+// makeStrategyGroupClientWithWorker is makeStrategyGroupClient with a hook
+// that shapes the replay worker; a nil hook keeps the client's executor and the shared options.
+func makeStrategyGroupClientWithWorker(
+	writeStrategy helix.WriteStrategy,
+	readStrategy helix.ReadStrategy,
+	failoverPolicy helix.FailoverPolicy,
+	hook groupWorkerHook,
+	extra ...helix.Option,
+) simulation.StrategyGroupSetupFunc {
 	return func(sessionA, sessionB cql.Session, mc *testutil.TestMetricsCollector) (*helix.CQLClient, *replay.MemoryReplayer, *replay.Worker, error) {
 		memReplayer := replay.NewMemoryReplayer(replay.WithQueueCapacity(50000))
 		topo := topology.NewLocal()
@@ -243,9 +260,14 @@ func makeStrategyGroupClient(
 			return nil, nil, nil, fmt.Errorf("failed to create client: %w", err)
 		}
 
-		worker := replay.NewMemoryWorker(memReplayer, client.DefaultExecuteFunc(),
-			append([]replay.WorkerOption{replay.WithWorkerMetrics(mc)}, groupWorkerOpts...)...,
-		)
+		execute := client.DefaultExecuteFunc()
+		workerOpts := append([]replay.WorkerOption{replay.WithWorkerMetrics(mc)}, groupWorkerOpts...)
+		if hook != nil {
+			var hookOpts []replay.WorkerOption
+			execute, hookOpts = hook(client, execute)
+			workerOpts = append(workerOpts, hookOpts...)
+		}
+		worker := replay.NewMemoryWorker(memReplayer, execute, workerOpts...)
 		if err := worker.Start(); err != nil {
 			client.Close()
 			return nil, nil, nil, fmt.Errorf("failed to start replay worker: %w", err)
@@ -392,6 +414,31 @@ func stickyCooldownGroup() simulation.StrategyGroup {
 		Scenarios: []simtypes.Scenario{
 			&scenarios.StickyCooldown{},
 			&scenarios.StickyReadFailoverBack{},
+		},
+	}
+}
+
+// gatedReplayGroup gates its replay worker with the client's ReplayAllowed,
+// so replay to a cluster waits while the client holds it as degraded.
+// Every other client in the simulation replays ungated.
+func gatedReplayGroup() simulation.StrategyGroup {
+	counts := &scenarios.GateCounts{}
+
+	return simulation.StrategyGroup{
+		Name: "gated-replay",
+		SetupFunc: makeStrategyGroupClientWithWorker(
+			policy.NewAdaptiveDualWrite(
+				policy.WithAdaptiveDeltaThreshold(100*time.Millisecond),
+				policy.WithAdaptiveStrikeThreshold(3),
+			),
+			policy.NewStickyRead(),
+			policy.NewActiveFailover(),
+			func(client *helix.CQLClient, execute replay.ExecuteFunc) (replay.ExecuteFunc, []replay.WorkerOption) {
+				return counts.Execute(execute), []replay.WorkerOption{replay.WithClusterGate(counts.Gate(client.ReplayAllowed))}
+			},
+		),
+		Scenarios: []simtypes.Scenario{
+			&scenarios.GatedReplayFlapping{Counts: counts},
 		},
 	}
 }
